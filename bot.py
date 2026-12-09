@@ -1047,6 +1047,56 @@ def pinterest_flow(chat_id, url):
     if not sent:
         send_message(chat_id, caption, markup=markup)
 
+def instagram_photo_fallback(chat_id, url):
+    """Instagram PHOTO posts: yt-dlp errors "There is no video in this
+    post" on the logged-out shell, but the classic
+    /p/<code>/media/?size=l endpoint still serves the full-size photo
+    with no login (verified live 2026-12-09 on the owner's own link).
+    Video posts/reels are NOT covered — those stay behind the login
+    wall until a session is configured."""
+    m = re.search(r"instagram\.com/(?:p|reel|reels)/([A-Za-z0-9_-]+)", url or "")
+    if not m:
+        return False
+    code = m.group(1)
+    try:
+        r = requests.get(f"https://www.instagram.com/p/{code}/media/?size=l",
+                         headers=PIN_UA, timeout=45)
+        if r.status_code != 200 or "image" not in (r.headers.get("Content-Type") or ""):
+            return False
+        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+        ext = "jpg" if "png" not in (r.headers.get("Content-Type") or "") else "png"
+        path = os.path.join(DOWNLOAD_DIR, f"ig_{uuid.uuid4().hex[:10]}.{ext}")
+        with open(path, "wb") as fh:
+            fh.write(r.content)
+        try:
+            size = os.path.getsize(path)
+            as_photo = size <= 10 * 1024 * 1024
+            method, field, kind = (("sendPhoto", "photo", "photo") if as_photo
+                                   else ("sendDocument", "document", "document"))
+            with open(path, "rb") as fh:
+                res = api(method, {"chat_id": chat_id, "caption": "🍿 Instagram"},
+                          timeout=300, files={field: fh})
+            msg = res.get("result") or {}
+            fid = None
+            if kind == "photo" and msg.get("photo"):
+                fid = msg["photo"][-1].get("file_id")
+            elif msg.get("document"):
+                fid = msg["document"].get("file_id")
+            if fid:
+                cache = load_cache()
+                cache[f"{url}|Image"] = {"file_id": fid, "kind": kind}
+                save_cache(cache)
+            bump_downloads()
+            return True
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    except Exception as e:
+        print("instagram photo fallback failed:", e, flush=True)
+        return False
+
 def show_quality_picker(chat_id, url):
     """YouTube / Instagram / Pinterest: thumbnail photo, caption
     "🍿 {title}", quality keyboard. No other text is sent."""
@@ -1058,6 +1108,9 @@ def show_quality_picker(chat_id, url):
     except Exception as e:
         print("extract failed:", e, flush=True)
         if platform_of(url) == "pinterest" and pinterest_image_fallback(chat_id, url):
+            maybe_send_ad(chat_id)
+            return
+        if platform_of(url) == "instagram" and instagram_photo_fallback(chat_id, url):
             maybe_send_ad(chat_id)
             return
         send_message(chat_id, MEDIA_ERROR)
