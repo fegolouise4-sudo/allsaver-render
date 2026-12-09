@@ -1278,6 +1278,20 @@ def tiktok_url_for(video_id):
 
 # ---------------------------------------------------------------- handlers
 
+def handle_channel_post(msg):
+    # Auto-reaction in the owner's channel (his order 2026-12-09): this bot
+    # adds 😱 to every new post in @sofaineroboot (-1004467532931). One bot
+    # can set only ONE reaction per post, so each of his reactor bots
+    # carries a different emoji (ASTA ❤️ · Tools7bot 🔥 · T1 🥰 · Cyber 👍
+    # · Music 💯 · AllSaver 😱 · ADEM 🤩).
+    try:
+        if msg.get("chat", {}).get("id") == -1004467532931:
+            api("setMessageReaction", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
+                                       "reaction": [{"type": "emoji", "emoji": "😱"}]})
+    except Exception:
+        pass
+
+
 def handle_message(msg):
     chat = msg.get("chat") or {}
     chat_id = chat.get("id")
@@ -1481,7 +1495,7 @@ def main():
     while True:
         try:
             res = api("getUpdates", {"offset": offset, "timeout": 30,
-                                     "allowed_updates": ["message", "callback_query"]},
+                                     "allowed_updates": ["message", "callback_query", "channel_post"]},
                       timeout=40)
             for upd in res.get("result", []):
                 offset = upd["update_id"] + 1
@@ -1490,6 +1504,8 @@ def main():
                         handle_message(upd["message"])
                     elif "callback_query" in upd:
                         handle_callback(upd["callback_query"])
+                    elif "channel_post" in upd:
+                        handle_channel_post(upd["channel_post"])
                 except Exception as e:
                     print("handler error:", e, flush=True)
         except Exception as e:
