@@ -1279,15 +1279,17 @@ def tiktok_url_for(video_id):
 # ---------------------------------------------------------------- handlers
 
 def handle_channel_post(msg):
-    # Auto-reaction in the owner's channel (his order 2026-12-09): this bot
-    # adds 😱 to every new post in @sofaineroboot (-1004467532931). One bot
-    # can set only ONE reaction per post, so each of his reactor bots
-    # carries a different emoji (ASTA ❤️ · Tools7bot 🔥 · T1 🥰 · Cyber 👍
-    # · Music 💯 · AllSaver 😱 · ADEM 🤩).
+    # Auto-reaction in the owner's channel (his orders 2026-12-09): one bot
+    # can set only ONE reaction per post, so each of his reactor bots adds
+    # one — and the emoji is RANDOM from the channel's available pool on
+    # every post, never the same pattern twice, so it does not look like
+    # bots (ASTA · Tools7bot · T1 · Music · AllSaver · ADEM).
     try:
         if msg.get("chat", {}).get("id") == -1004467532931:
+            import random
+            emoji = random.choice(["❤️", "🔥", "👍", "🥰", "👏", "😱", "🤩", "💯", "🤣", "🍓", "😇", "🤗", "😘", "😎", "💘"])
             api("setMessageReaction", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
-                                       "reaction": [{"type": "emoji", "emoji": "😱"}]})
+                                       "reaction": [{"type": "emoji", "emoji": emoji}]})
     except Exception:
         pass
 
