@@ -328,6 +328,60 @@ if _ig_raw:
         print("IG_COOKIES write failed:", e, flush=True)
         _IG_COOKIES_FILE = None
 
+def _ig_login_cookies_file():
+    """Log in with IG_USERNAME / IG_PASSWORD (env vars, the way ASTA
+    does it on Render) and write the resulting session as a Netscape
+    cookies file for yt-dlp. Returns the file path or None. A login
+    checkpoint ("approve in the app") just gives up quietly."""
+    user = os.environ.get("IG_USERNAME", "").strip()
+    pw = os.environ.get("IG_PASSWORD", "")
+    if not user or not pw:
+        return None
+    try:
+        sess = requests.Session()
+        sess.headers.update({
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                          "AppleWebKit/537.36 (KHTML, like Gecko) "
+                          "Chrome/124.0 Safari/537.36",
+            "X-IG-App-ID": "936619743392459",
+            "Referer": "https://www.instagram.com/accounts/login/",
+        })
+        sess.get("https://www.instagram.com/", timeout=30)
+        csrf = sess.cookies.get("csrftoken") or ""
+        sess.headers["X-CSRFToken"] = csrf
+        import time as _t
+        r = sess.post(
+            "https://www.instagram.com/api/v1/web/accounts/login/ajax/",
+            data={"username": user,
+                  "enc_password": f"#PWD_INSTAGRAM_BROWSER:0:{int(_t.time())}:{pw}",
+                  "queryParams": "{}", "optIntoOneTap": "false"},
+            timeout=30)
+        data = r.json()
+        if data.get("checkpoint_url") or data.get("message") == "checkpoint_required":
+            print("IG login: checkpoint required (approve in the Instagram app)", flush=True)
+            return None
+        if not data.get("authenticated"):
+            print("IG login failed:", str(data)[:160], flush=True)
+            return None
+        path = os.path.join(BASE_DIR, "ig_cookies.txt")
+        lines = ["# Netscape HTTP Cookie File"]
+        for c in sess.cookies:
+            dom = c.domain or ".instagram.com"
+            if not dom.startswith("."):
+                dom = "." + dom.lstrip(".")
+            lines.append("\t".join([dom, "TRUE", c.path or "/", "TRUE",
+                                     str(int(c.expires or 0)), c.name, c.value]))
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+        print("IG login ok, session saved", flush=True)
+        return path
+    except Exception as e:
+        print("IG login error:", e, flush=True)
+        return None
+
+if _IG_COOKIES_FILE is None:
+    _IG_COOKIES_FILE = _ig_login_cookies_file()
+
 def _opts_for(url, base):
     """Copy of base yt-dlp opts, with the Instagram session attached
     when the URL is Instagram."""
