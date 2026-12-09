@@ -1,0 +1,1389 @@
+#!/usr/bin/env python3
+"""All Saver clone v3 — Telegram video/photo/audio downloader bot.
+
+A clean-room re-implementation matching the LIVE-INSPECTED behaviour of
+@allsaverbot, read from the user's actual chat history in Telegram Web
+on 2026-11-27 (evening). This v3 overrides the older FindMini-screenshot
+texts used in v2 — those were an older version of the original bot.
+
+Confirmed v3 behaviour:
+- /start -> one fixed welcome text, no buttons. The command menu holds
+  ONLY /start and /subscription. There is NO language picker and NO
+  music search in the original.
+- Plain text and unsupported-platform links -> a fixed trilingual
+  (RU/EN/UZ) fallback message.
+- YouTube / Instagram / Pinterest link -> thumbnail photo, caption
+  "🍿 {title}", and a quality keyboard (360p/480p, 720p ( ⏳ )/1080p,
+  🎶 Audio). Tapping a quality first edits the picker caption to
+  "🍿 {title}\\n🔗 {url}\\n📺 {quality}" (keyboard removed), then the
+  file is sent as a new message. No "Downloading..." text anywhere.
+- TikTok link -> NO picker: the video is sent directly, then a second
+  message with just the TikTok video ID and [Play audio | Download].
+- Media failure -> "⚠️ The media file could not be downloaded".
+
+Long-polling bot on the raw Telegram Bot API (requests only).
+Downloads are done with yt-dlp. The token is never stored here:
+each request URL is built with a fresh surrogate from authd, swapped
+for the real token on egress (see custom.telegram-allsaver-bot
+connector). OWNER_ID (owner-only /stats and /broadcast) comes from the
+environment / .env if present, and defaults to the owner's Telegram id.
+The original's support contact is NOT reproduced anywhere in this clone.
+"""
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import uuid
+
+import requests
+
+try:
+    sys.path.insert(0, "/opt/muse/skills/custom-connector-setup/bin")
+    from dynamic_credentials import dynamic_credential_entry
+except Exception:
+    dynamic_credential_entry = None
+
+CONNECTOR = "custom.telegram-allsaver-bot"
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DOWNLOAD_DIR = os.path.join(BASE_DIR, "downloads")
+USERS_PATH = os.path.join(BASE_DIR, "users.json")        # {uid: {...}} tracking for owner tools
+CACHE_PATH = os.path.join(BASE_DIR, "cache.json")        # {"url|quality": {"file_id": ..., "kind": ...}}
+SETTINGS_PATH = os.path.join(BASE_DIR, "settings.json")  # ads placeholder, branding flag, counters
+MAX_FILE_SIZE = 50 * 1024 * 1024  # Telegram bot upload limit (~50 MB)
+
+# ---------------------------------------------------------------- .env
+
+def load_env(path=None):
+    path = path or os.path.join(BASE_DIR, ".env")
+    env = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    except FileNotFoundError:
+        pass
+    for k, v in env.items():
+        os.environ.setdefault(k, v)
+    return env
+
+load_env()
+# No BOT_TOKEN anywhere: the token lives in the Secure Vault behind the
+# custom.telegram-allsaver-bot connector and is fetched per request as a
+# surrogate (see api_url below), exactly like cyber-bot. OWNER_ID may be
+# overridden via environment / .env; default is the owner's Telegram id.
+OWNER_ID = 8973322722
+
+# ------------------------------------------------------------------ maintenance (shared)
+MAINT_PATH = os.path.expanduser("~/workspace/bots-maintenance.json")
+MAINT_KEY = "allsaver"
+MAINT_TEXT = "🛠️ The bot is under maintenance — back soon."
+
+def maint_on(key=None):
+    try:
+        with open(MAINT_PATH, encoding="utf-8") as fh:
+            return bool(json.load(fh).get(key or MAINT_KEY))
+    except Exception:
+        return False
+
+def maint_set(key, val):
+    d = {}
+    try:
+        with open(MAINT_PATH, encoding="utf-8") as fh:
+            d = json.load(fh)
+    except Exception:
+        pass
+    d[key] = bool(val)
+    with open(MAINT_PATH, "w", encoding="utf-8") as fh:
+        json.dump(d, fh, ensure_ascii=False)
+
+try:
+    _owner_env = int(os.environ.get("OWNER_ID", "0") or 0)
+    if _owner_env:
+        OWNER_ID = _owner_env
+except ValueError:
+    pass
+
+# ---------------------------------------------------------------- confirmed texts (v3, live-inspected 2026-11-27)
+
+# /start reply — byte-exact, sent with no buttons / no keyboard.
+WELCOME = "🤍 Hi! This is a bot for downloading videos/photos/audio from popular social networks.\nHow to use it:\n1. Log into one of the social networks.\n2. Choose an interesting video/photo.\n3. Click the \"Copy link\" button.\n4. Send the link to the bot and get the downloaded file!\n🔗 The bot can download from:\n• YouTube\n• Instagram\n• TikTok\n• Pinterest\n💳 Turn off the ads\n/subscription"
+
+# Answer to plain text and to unsupported-platform links — byte-exact
+# trilingual (Russian / English / Uzbek) fallback.
+FALLBACK = "Бот скачивает только из YouTube, Instagram, TikTok & Pinterest.\nThe bot downloads only from YouTube, Instagram, TikTok & Pinterest.\nBot faqat YouTube, Instagram, TikTok va Pinterestdan yuklab oladi."
+
+# Media failure message, as observed in the user's history.
+MEDIA_ERROR = "⚠️ The media file could not be downloaded"
+
+# Bot description ("What can this bot do?") as shown in the original's
+# chat header. Applied via setMyDescription at startup ONLY when
+# settings.json has apply_branding=true (default false).
+BOT_DESCRIPTION = "Этот бот может скачивать из\nInstagram | TikTok | YouTube | Pinterest | Likee\nОтправь ссылку и получи видео!\nThis bot can download from\nInstagram | TikTok | YouTube | Pinterest | Likee\nSend link and get your video!"
+
+# /subscription reply — the original's exact subscription text/pricing
+# was never observed; this is a placeholder for the owner to fill in.
+SUBSCRIPTION_TEXT = "📵 Disable ads\n\nThis bot is free and shows occasional ads.\nA subscription turns the ads off.\n\nTo subscribe, contact: @filaaman"
+
+STATS_DENIED = "⛔ This command is for the bot owner only."
+YTDLP_MISSING = "⚠️ The download engine (yt-dlp) is not installed on the server yet. The owner needs to run: pip install -r requirements.txt"
+
+# ---------------------------------------------------------------- storage
+
+def _load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return default
+
+def _save_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+def load_users():
+    return _load_json(USERS_PATH, {})
+
+def track_user(uid, username=None):
+    if not uid:
+        return
+    users = load_users()
+    rec = users.get(str(uid), {})
+    changed = False
+    if "first_seen" not in rec:
+        rec["first_seen"] = int(time.time())
+        changed = True
+    if username and rec.get("username") != username:
+        rec["username"] = username
+        changed = True
+    if changed:
+        users[str(uid)] = rec
+        _save_json(USERS_PATH, users)
+
+def load_cache():
+    return _load_json(CACHE_PATH, {})
+
+def save_cache(cache):
+    _save_json(CACHE_PATH, cache)
+
+def load_settings():
+    s = _load_json(SETTINGS_PATH, {})
+    s.setdefault("ad_enabled", False)
+    s.setdefault("ad_probability", 0.0)
+    s.setdefault("ad_text", "")
+    s.setdefault("apply_branding", False)
+    s.setdefault("downloads", 0)
+    return s
+
+def bump_downloads():
+    s = load_settings()
+    s["downloads"] = int(s.get("downloads", 0)) + 1
+    _save_json(SETTINGS_PATH, s)
+
+# ---------------------------------------------------------------- keyboards
+
+def kb(rows):
+    return {"inline_keyboard": rows}
+
+def btn(text, data=None, url=None):
+    b = {"text": text}
+    if url:
+        b["url"] = url
+    else:
+        b["callback_data"] = data
+    return b
+
+# ---------------------------------------------------------------- api
+
+SESSION = requests.Session()
+
+def api_url(method):
+    # Render copy: BOT_TOKEN env var carries the real token.
+    # VM copy: fresh surrogate per request, inserted RAW (never via
+    # url_with_surrogate_path_segment — it percent-encodes the ':' in
+    # 'hsurr:...' and the egress swap then never fires: Telegram 404.
+    # A swapped but wrong token gives 401 instead.)
+    tok = os.environ.get("BOT_TOKEN", "").strip()
+    if tok:
+        return f"https://api.telegram.org/bot{tok}/{method}"
+    entry = dynamic_credential_entry(CONNECTOR, "access_token")
+    return f"https://api.telegram.org/bot{str(entry['surrogate']).strip()}/{method}"
+
+def api(method, params=None, timeout=35, files=None):
+    url = api_url(method)
+    if files:
+        r = SESSION.post(url, data=params or {}, files=files, timeout=timeout)
+    elif params is not None:
+        r = SESSION.post(url, json=params, timeout=timeout)
+    else:
+        r = SESSION.get(url, timeout=timeout)
+    r.raise_for_status()
+    return r.json()
+
+def send_message(chat_id, text, markup=None, parse_mode=None):
+    p = {"chat_id": chat_id, "text": text}
+    if parse_mode:
+        p["parse_mode"] = parse_mode
+    if markup:
+        p["reply_markup"] = markup
+    return api("sendMessage", p)
+
+def answer(qid, text=None):
+    p = {"callback_query_id": qid}
+    if text:
+        p["text"] = text
+    try:
+        api("answerCallbackQuery", p)
+    except Exception:
+        pass
+
+def send_status(chat_id):
+    """«جاري التحميل 👀» notice while a download runs (owner order
+    2026-12-08: users must see the bot is working). Returns message_id."""
+    try:
+        r = send_message(chat_id, "• جاري التحميل 👀 ...")
+        return (r.get("result") or {}).get("message_id")
+    except Exception:
+        return None
+
+def del_status(chat_id, mid):
+    if mid:
+        try:
+            api("deleteMessage", {"chat_id": chat_id, "message_id": mid})
+        except Exception:
+            pass
+
+def maybe_send_ad(chat_id):
+    # In the original, ads arrive as occasional SEPARATE messages (e.g.
+    # a VPN GIF ad). The clone keeps this settings.json placeholder OFF
+    # by default; the owner can enable a text ad line here.
+    s = load_settings()
+    text = (s.get("ad_text") or "").strip()
+    if not s.get("ad_enabled") or not text:
+        return
+    try:
+        prob = float(s.get("ad_probability", 0) or 0)
+    except (TypeError, ValueError):
+        prob = 0
+    if prob > 0 and random.random() < prob:
+        try:
+            send_message(chat_id, text)
+        except Exception as e:
+            print("ad send failed:", e, flush=True)
+
+# ---------------------------------------------------------------- yt-dlp
+
+def ytdlp_available():
+    try:
+        import yt_dlp  # noqa: F401
+        return True
+    except Exception:
+        return shutil.which("yt-dlp") is not None
+
+def _ydl(opts):
+    import yt_dlp
+    return yt_dlp.YoutubeDL(opts)
+
+BASE_YDL_OPTS = {"quiet": True, "no_warnings": True, "noplaylist": True}
+
+# YouTube serves most formats split (video-only + audio-only) and needs a
+# JavaScript runtime to unlock the full format list. Node is present on
+# this host; register it so yt-dlp can use it.
+_NODE = shutil.which("node") or ("/usr/bin/node" if os.path.exists("/usr/bin/node") else None)
+if _NODE:
+    BASE_YDL_OPTS["js_runtimes"] = {"node": {"path": _NODE}}
+
+# Optional: YouTube may bot-check datacenter IPs on actual downloads.
+# If a cookies.txt (Netscape format, exported from a logged-in browser)
+# exists in the project folder — or YT_COOKIES_FILE points to one — it is
+# passed to yt-dlp automatically.
+_COOKIES = os.environ.get("YT_COOKIES_FILE", "").strip() or os.path.join(BASE_DIR, "cookies.txt")
+if os.path.exists(_COOKIES):
+    BASE_YDL_OPTS["cookiefile"] = _COOKIES
+
+def _retry_plan(url):
+    """(attempts, sleeps) for extract/download retries. Pinterest cuts
+    connections in bursts through this egress (owner report 2026-12-09:
+    video AND photo pins failed while every retry landed inside one bad
+    ~1-minute window), so Pinterest gets a longer, patient plan."""
+    u = (url or "").lower()
+    if "pin.it" in u or "pinterest." in u:
+        return 6, [5, 10, 15, 20, 30]
+    return 3, [4, 4]
+
+def _is_transient(err):
+    s = str(err).lower()
+    return any(k in s for k in ("timed out", "timeout", "incompleteread",
+                                "connection", "temporarily", "eof occurred",
+                                "transporterror"))
+
+def extract_info(url):
+    """Return the yt-dlp info dict for a URL (no download).
+
+    Transient network failures (timeouts, cut connections) are retried
+    up to 3 times with a short pause — a single timeout must not surface
+    to the user as a failed download."""
+    attempts, sleeps = _retry_plan(url)
+    last = None
+    for attempt in range(attempts):
+        try:
+            with _ydl(dict(BASE_YDL_OPTS)) as ydl:
+                return ydl.extract_info(url, download=False)
+        except Exception as e:
+            last = e
+            if attempt < attempts - 1 and _is_transient(e):
+                print("extract retry", attempt + 1, "for", url, ":", e, flush=True)
+                time.sleep(sleeps[min(attempt, len(sleeps) - 1)])
+                continue
+            raise
+    raise last
+
+QUALITIES = [360, 480, 720, 1080]
+
+def available_qualities(info):
+    """Quality labels actually available, from the format list (+ Audio)."""
+    heights = set()
+    for f in info.get("formats") or []:
+        h = f.get("height")
+        if h:
+            heights.add(int(h))
+    out = []
+    if heights:
+        max_h = max(heights)
+        for q in QUALITIES:
+            if max_h >= q:
+                out.append(f"{q}p")
+        if not out:  # only sub-360p exists: offer the real best height
+            out.append(f"{max_h}p")
+    out.append("Audio")
+    return out
+
+def quality_height(label):
+    return None if label == "Audio" else int(label.rstrip("p"))
+
+PENDING_MEDIA = {}    # sid -> {"url","title","qualities":[...]}
+PENDING_DIRECT = {}   # sid -> Pinterest page-first entry {kind,title,page,urls|hls}
+PENDING_TIKTOK = {}   # video_id -> {"url"}
+PENDING_BROADCAST = set()  # owner chat ids waiting for broadcast content
+
+def media_sid(url):
+    return hashlib.md5((url + str(time.time())).encode()).hexdigest()[:10] + uuid.uuid4().hex[:4]
+
+def quality_label(q):
+    # Exact labels from the live inspection (2026-11-27): the 720p label
+    # is "🎬 720p ( ⏳ )" — spaces inside the parentheses, hourglass ⏳
+    # (U+23F3). Audio uses 🎶.
+    if q == "Audio":
+        return "🎶 Audio"
+    if q == "720p":
+        return "🎬 720p ( ⏳ )"
+    return f"🎬 {q}"
+
+def quality_kb(sid, qualities):
+    # Live-inspected layout:
+    #   [🎬 360p]        [🎬 480p]
+    #   [🎬 720p ( ⏳ )]  [🎬 1080p]
+    #   [🎶 Audio]
+    # Only available qualities; video qualities packed two per row in
+    # order, Audio always alone on its own final full-width row.
+    videos = [q for q in qualities if q != "Audio"]
+    rows = []
+    for i in range(0, len(videos), 2):
+        rows.append([btn(quality_label(q), f"q:{sid}:{q}")
+                     for q in videos[i:i + 2]])
+    if "Audio" in qualities:
+        rows.append([btn(quality_label("Audio"), f"q:{sid}:Audio")])
+    return kb(rows)
+
+AUDIO_MAX = 45 * 1024 * 1024  # keep audio under the Telegram send limit
+
+def _shrink_audio(path):
+    """Owner order 2026-12-09 («وزي ثقيل خففو»): if an audio file is too
+    heavy to send, re-encode it at a bitrate fitted to its duration so
+    it lands under AUDIO_MAX instead of failing the download."""
+    try:
+        if os.path.getsize(path) <= AUDIO_MAX or not shutil.which("ffmpeg"):
+            return path
+        dur = 0.0
+        if shutil.which("ffprobe"):
+            r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                                "format=duration", "-of", "csv=p=0", path],
+                               capture_output=True, text=True, timeout=30)
+            dur = float((r.stdout or "0").strip() or 0)
+        kbps = int(AUDIO_MAX * 8 / dur / 1000) if dur > 0 else 48
+        kbps = max(32, min(128, kbps))
+        out = os.path.splitext(path)[0] + ".lite.mp3"
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path, "-vn",
+                        "-c:a", "libmp3lame", "-b:a", f"{kbps}k", out],
+                       timeout=1200, check=True)
+        if os.path.exists(out) and os.path.getsize(out) < os.path.getsize(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            return out
+    except Exception as e:
+        print("audio shrink failed:", e, flush=True)
+    return path
+
+def download_media(url, quality):
+    """Download via yt-dlp into DOWNLOAD_DIR. quality is "360p".."1080p",
+    "Audio" or "Best" (TikTok direct). Returns file path. Raises on failure."""
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    stamp = uuid.uuid4().hex[:12]
+    outtmpl = os.path.join(DOWNLOAD_DIR, f"{stamp}.%(ext)s")
+    if quality == "Audio":
+        opts = dict(BASE_YDL_OPTS, format="bestaudio/best", outtmpl=outtmpl)
+        if shutil.which("ffmpeg"):
+            opts["postprocessors"] = [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "128",
+            }]
+    elif quality == "Best":
+        opts = dict(BASE_YDL_OPTS, format="bv*+ba/b/best",
+                    outtmpl=outtmpl, merge_output_format="mp4")
+    else:
+        h = quality_height(quality)
+        # Most sites (YouTube first) serve split video-only + audio-only
+        # formats; a plain "best[ext=mp4]" matches nothing there. Merge
+        # best-video + best-audio instead, then fall back step by step.
+        fmt = (f"bv*[height<={h}]+ba/b[height<={h}]/bv*+ba/b"
+               if h else "bv*+ba/b")
+        opts = dict(BASE_YDL_OPTS, format=fmt, outtmpl=outtmpl,
+                    merge_output_format="mp4")
+    attempts, sleeps = _retry_plan(url)
+    last = None
+    for attempt in range(attempts):
+        try:
+            with _ydl(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                path = ydl.prepare_filename(info)
+            break
+        except Exception as e:
+            last = e
+            if attempt < attempts - 1 and _is_transient(e):
+                print("download retry", attempt + 1, "for", url, ":", e, flush=True)
+                time.sleep(sleeps[min(attempt, len(sleeps) - 1)])
+                continue
+            raise
+    else:
+        raise last
+    if quality == "Audio" and shutil.which("ffmpeg"):
+        mp3 = os.path.splitext(path)[0] + ".mp3"
+        if os.path.exists(mp3):
+            path = mp3
+    if not os.path.exists(path):  # merged file may have a different extension
+        for name in os.listdir(DOWNLOAD_DIR):
+            if name.startswith(stamp):
+                path = os.path.join(DOWNLOAD_DIR, name)
+                break
+    if quality == "Audio":
+        path = _shrink_audio(path)
+    return path
+
+IMAGE_EXTS = ("jpg", "jpeg", "png", "webp")
+
+def is_image_info(info):
+    """True when the post is a photo/picture (Instagram photo posts,
+    Pinterest image pins…): no video stream and no audio stream."""
+    fmts = info.get("formats") or []
+    if not fmts:
+        return (info.get("ext") or "").lower() in IMAGE_EXTS
+    for f in fmts:
+        if f.get("vcodec") not in (None, "none"):
+            return False
+        if f.get("acodec") not in (None, "none") and (f.get("ext") or "").lower() not in IMAGE_EXTS:
+            return False
+    return True
+
+def download_image_file(url):
+    """Download a photo post via yt-dlp. Returns the local file path."""
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    stamp = uuid.uuid4().hex[:12]
+    outtmpl = os.path.join(DOWNLOAD_DIR, f"{stamp}.%(ext)s")
+    opts = dict(BASE_YDL_OPTS, format="best", outtmpl=outtmpl)
+    with _ydl(opts) as ydl:
+        info = ydl.extract_info(url, download=True)
+        path = ydl.prepare_filename(info)
+    if not os.path.exists(path):
+        for name in os.listdir(DOWNLOAD_DIR):
+            if name.startswith(stamp):
+                path = os.path.join(DOWNLOAD_DIR, name)
+                break
+    return path
+
+def deliver_image(chat_id, url, title):
+    """Photo post: download the picture and send it (photo when small
+    enough, document otherwise). Cache-aware via Telegram file_id."""
+    cache = load_cache()
+    ckey = f"{url}|Image"
+    cached = cache.get(ckey)
+    if cached and cached.get("file_id"):
+        method = "sendPhoto" if cached.get("kind") == "photo" else "sendDocument"
+        field = "photo" if method == "sendPhoto" else "document"
+        try:
+            api(method, {"chat_id": chat_id, field: cached["file_id"],
+                         "caption": f"🍿 {title}"[:1024]})
+            bump_downloads()
+            return True
+        except Exception as e:
+            print("cached image send failed, redownloading:", e, flush=True)
+            cache.pop(ckey, None)
+            save_cache(cache)
+    path = None
+    try:
+        path = download_image_file(url)
+        size = os.path.getsize(path)
+        ext = os.path.splitext(path)[1].lstrip(".").lower()
+        as_photo = size <= 10 * 1024 * 1024 and ext in IMAGE_EXTS
+        method, field, kind = ("sendPhoto", "photo", "photo") if as_photo else ("sendDocument", "document", "document")
+        with open(path, "rb") as fh:
+            res = api(method, {"chat_id": chat_id, "caption": f"🍿 {title}"[:1024]},
+                      timeout=300, files={field: fh})
+        msg = res.get("result") or {}
+        fid = None
+        if kind == "photo" and msg.get("photo"):
+            fid = msg["photo"][-1].get("file_id")
+        elif msg.get("document"):
+            fid = msg["document"].get("file_id")
+        if fid:
+            cache = load_cache()
+            cache[ckey] = {"file_id": fid, "kind": kind}
+            save_cache(cache)
+        bump_downloads()
+        return True
+    finally:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+# ------------------------------------------------------------- TikTok fallback
+
+def tikwm_fetch(url):
+    """tikwm.com API — fallback route for TikTok when yt-dlp is blocked
+    or times out. Returns the data dict (play / hdplay / music / id)."""
+    r = requests.get("https://www.tikwm.com/api/",
+                     params={"url": url, "hd": 1},
+                     headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                     timeout=30)
+    r.raise_for_status()
+    return (r.json() or {}).get("data") or {}
+
+def download_direct(file_url, ext):
+    """Stream a direct media URL to a local file. Returns the path."""
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    path = os.path.join(DOWNLOAD_DIR, f"{uuid.uuid4().hex[:12]}.{ext}")
+    with requests.get(file_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+                      timeout=120, stream=True) as r:
+        r.raise_for_status()
+        with open(path, "wb") as fh:
+            for chunk in r.iter_content(chunk_size=1 << 16):
+                if chunk:
+                    fh.write(chunk)
+    return path
+
+def send_downloaded_file(chat_id, path, quality, caption=None):
+    """Upload a local file; returns (kind, file_id) or None if too big."""
+    size = os.path.getsize(path)
+    if size > MAX_FILE_SIZE:
+        return None
+    if quality == "Audio":
+        method, field, kind = "sendAudio", "audio", "audio"
+    else:
+        method, field, kind = "sendVideo", "video", "video"
+    params = {"chat_id": chat_id, "supports_streaming": "true"}
+    if caption:
+        params["caption"] = caption[:1000]
+    with open(path, "rb") as fh:
+        res = api(method, params, timeout=300, files={field: fh})
+    msg = res.get("result") or {}
+    sent = msg.get(kind) or msg.get("document") or {}
+    return kind, sent.get("file_id")
+
+def send_by_file_id(chat_id, kind, file_id, caption=None):
+    method = "sendAudio" if kind == "audio" else "sendVideo"
+    p = {"chat_id": chat_id, kind: file_id}
+    if caption:
+        p["caption"] = caption[:1000]
+    return api(method, p)
+
+def deliver(chat_id, url, quality, caption=None):
+    """Cache-aware download + send. Returns True on success.
+    Cache key is url|quality ("Best" for the TikTok direct video)."""
+    cache = load_cache()
+    ckey = f"{url}|{quality}"
+    cached = cache.get(ckey)
+    if cached and cached.get("file_id"):
+        try:
+            send_by_file_id(chat_id, cached.get("kind", "video"),
+                            cached["file_id"], caption)
+            bump_downloads()
+            return True
+        except Exception as e:
+            print("cached send failed, redownloading:", e, flush=True)
+            cache.pop(ckey, None)
+            save_cache(cache)
+    path = None
+    try:
+        path = download_media(url, quality)
+        got = send_downloaded_file(chat_id, path, quality, caption)
+        if not got:
+            return False
+        kind, file_id = got
+        if file_id:
+            cache = load_cache()
+            cache[ckey] = {"file_id": file_id, "kind": kind}
+            save_cache(cache)
+        bump_downloads()
+        return True
+    finally:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+# ---------------------------------------------------------------- platform routing
+
+URL_RE = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+
+def platform_of(url):
+    """'youtube' | 'instagram' | 'tiktok' | 'pinterest' | None.
+    Domain check only, per the live-inspected supported set."""
+    try:
+        host = urllib.parse.urlparse(url).netloc.lower()
+    except Exception:
+        return None
+    host = host.split("@")[-1].split(":")[0]
+    if host == "youtu.be" or host == "youtube.com" or host.endswith(".youtube.com"):
+        return "youtube"
+    if host == "instagram.com" or host.endswith(".instagram.com"):
+        return "instagram"
+    if host == "tiktok.com" or host.endswith(".tiktok.com"):
+        return "tiktok"
+    if (host == "pin.it" or host == "pinterest.com"
+            or host.startswith("pinterest.") or ".pinterest." in host):
+        return "pinterest"
+    return None
+
+# ---------------------------------------------------------------- flows
+
+def pinterest_image_fallback(chat_id, url):
+    """Pinterest PHOTO pins: yt-dlp's extractor fails them with
+    "No video formats found" (owner report 2026-12-09: «حتا صورة»).
+    Fall back to the pin page's og:image and send it as a picture,
+    cached by file_id like deliver_image."""
+    try:
+        hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                             "AppleWebKit/537.36 (KHTML, like Gecko) "
+                             "Chrome/124.0 Safari/537.36"}
+        r = requests.get(url, headers=hdr, timeout=45)
+        r.raise_for_status()
+        html = r.text
+        m = re.search(r'<meta[^>]*property="og:image"[^>]*>', html)
+        img = None
+        if m:
+            cm = re.search(r'content="([^"]+)"', m.group(0))
+            if cm:
+                img = cm.group(1)
+        if not img:
+            return False
+        tm = re.search(r'<meta[^>]*property="og:title"[^>]*>', html)
+        title = "Pinterest"
+        if tm:
+            cm = re.search(r'content="([^"]+)"', tm.group(0))
+            if cm and cm.group(1).strip():
+                title = cm.group(1).strip()
+        cands = []
+        big = re.sub(r"/\d+x/", "/1200x/", img)
+        if big != img:
+            cands.append(big)
+        cands.append(img)
+        os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+        path = None
+        for cand in cands:
+            try:
+                ir = requests.get(cand, headers=hdr, timeout=45)
+                if ir.status_code == 200 and "image" in (ir.headers.get("Content-Type") or ""):
+                    ext = cand.rsplit(".", 1)[-1].split("?")[0].lower()
+                    if ext not in IMAGE_EXTS:
+                        ext = "jpg"
+                    path = os.path.join(DOWNLOAD_DIR, f"pin_{uuid.uuid4().hex[:10]}.{ext}")
+                    with open(path, "wb") as fh:
+                        fh.write(ir.content)
+                    break
+            except Exception:
+                continue
+        if not path:
+            return False
+        try:
+            size = os.path.getsize(path)
+            ext = os.path.splitext(path)[1].lstrip(".").lower()
+            as_photo = size <= 10 * 1024 * 1024 and ext in IMAGE_EXTS
+            method, field, kind = (("sendPhoto", "photo", "photo") if as_photo
+                                   else ("sendDocument", "document", "document"))
+            with open(path, "rb") as fh:
+                res = api(method, {"chat_id": chat_id, "caption": f"🍿 {title}"[:1024]},
+                          timeout=300, files={field: fh})
+            msg = res.get("result") or {}
+            fid = None
+            if kind == "photo" and msg.get("photo"):
+                fid = msg["photo"][-1].get("file_id")
+            elif msg.get("document"):
+                fid = msg["document"].get("file_id")
+            if fid:
+                cache = load_cache()
+                cache[f"{url}|Image"] = {"file_id": fid, "kind": kind}
+                save_cache(cache)
+            bump_downloads()
+            return True
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    except Exception as e:
+        print("pinterest image fallback failed:", e, flush=True)
+        return False
+
+PIN_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/124.0 Safari/537.36"}
+
+def _pin_meta(html, prop):
+    m = re.search(r'<meta[^>]*property="og:%s"[^>]*>' % prop, html)
+    if m:
+        cm = re.search(r'content="([^"]*)"', m.group(0))
+        if cm:
+            return cm.group(1)
+    return None
+
+def parse_pin_page(html):
+    """Video/photo data straight from the pin page's own JSON — the
+    yt-dlp Pinterest metadata API cuts connections in bursts through
+    this egress while the page itself loads fine (owner report
+    2026-12-09: downloads took minutes of retries)."""
+    mp4s = {}
+    for m in re.finditer(r'"videoList(\d+)P"', html):
+        seg = html[m.end():m.end() + 600]
+        um = re.search(r'"url":"(https://v1\.pinimg\.com/videos/iht/expMp4/[^"]+\.mp4)"', seg)
+        if um:
+            mp4s[f"{m.group(1)}p"] = um.group(1)
+    if not mp4s:
+        for um in re.finditer(r'(https://v1\.pinimg\.com/videos/iht/expMp4/[^"\\]+?_(\d+)w\.mp4)', html):
+            mp4s[f"{um.group(2)}p"] = um.group(1)
+    hm = re.search(r'(https://v1\.pinimg\.com/videos/iht/hls/[^"\\]+?\.m3u8)', html)
+    return {"mp4s": mp4s, "hls": hm.group(1) if hm else None,
+            "image": _pin_meta(html, "image"), "title": _pin_meta(html, "title")}
+
+def _download_file(url, ext):
+    """Stream a direct file (Pinterest expMp4) to DOWNLOAD_DIR."""
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    path = os.path.join(DOWNLOAD_DIR, f"{uuid.uuid4().hex[:12]}.{ext}")
+    last = None
+    for attempt in range(3):
+        try:
+            with requests.get(url, headers=PIN_UA, stream=True, timeout=120) as r:
+                r.raise_for_status()
+                with open(path, "wb") as fh:
+                    for chunk in r.iter_content(1 << 20):
+                        fh.write(chunk)
+            return path
+        except Exception as e:
+            last = e
+            print("direct download retry", attempt + 1, ":", e, flush=True)
+            time.sleep(3)
+    raise last
+
+def do_download_direct(chat_id, ditem, quality, title):
+    """Download+send for a PENDING_DIRECT (Pinterest page-first) entry."""
+    path = None
+    try:
+        if ditem["kind"] == "hls" and quality != "Audio":
+            variants = ditem.get("variants") or {}
+            if not variants:
+                return False
+            want = int(quality.rstrip("p")) if quality.rstrip("p").isdigit() else max(variants)
+            le = [h for h in variants if h <= want]
+            pick = max(le) if le else min(variants)
+            os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+            path = os.path.join(DOWNLOAD_DIR, f"{uuid.uuid4().hex[:12]}.mp4")
+            cmd = ["ffmpeg", "-y", "-v", "error", "-i", variants[pick]]
+            if ditem.get("audio"):
+                cmd += ["-i", ditem["audio"], "-map", "0:v:0", "-map", "1:a:0"]
+            cmd += ["-c", "copy", "-movflags", "+faststart", path]
+            ok_dl = False
+            for _try in range(2):
+                try:
+                    subprocess.run(cmd, timeout=1200, check=True)
+                    ok_dl = os.path.exists(path) and os.path.getsize(path) > 0
+                    if ok_dl:
+                        break
+                except Exception as e:
+                    print("hls ffmpeg retry:", e, flush=True)
+                    time.sleep(3)
+            if not ok_dl:
+                return False
+            got = send_downloaded_file(chat_id, path, quality, caption=title)
+            if got:
+                bump_downloads()
+                return True
+            return False
+        urls = ditem.get("urls") or {}
+        if quality == "Audio":
+            src_url = None
+            if urls:
+                src_url = urls[sorted(urls, key=lambda q: int(q.rstrip("p")))[-1]]
+            if src_url:
+                path = _download_file(src_url, "mp4")
+            elif ditem.get("audio") or ditem.get("variants"):
+                best = None
+                if ditem.get("variants"):
+                    best = ditem["variants"][max(ditem["variants"])]
+                src = ditem.get("audio") or best
+                os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+                path = os.path.join(DOWNLOAD_DIR, f"{uuid.uuid4().hex[:12]}.m4a")
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-vn",
+                                "-c:a", "libmp3lame", "-b:a", "128k",
+                                os.path.splitext(path)[0] + ".mp3"],
+                               timeout=1200, check=True)
+                path = os.path.splitext(path)[0] + ".mp3"
+            else:
+                return False
+            if not shutil.which("ffmpeg"):
+                return False
+            if not path.endswith(".mp3"):
+                mp3 = os.path.splitext(path)[0] + ".mp3"
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", path, "-vn",
+                                "-c:a", "libmp3lame", "-b:a", "128k", mp3],
+                               timeout=1200, check=True)
+                os.remove(path)
+                path = mp3
+            path = _shrink_audio(path)
+            got = send_downloaded_file(chat_id, path, "Audio", caption=title)
+        else:
+            src_url = urls.get(quality)
+            if not src_url and urls:
+                src_url = urls[sorted(urls, key=lambda q: int(q.rstrip("p")))[-1]]
+            if not src_url:
+                return False
+            path = _download_file(src_url, "mp4")
+            got = send_downloaded_file(chat_id, path, quality, caption=title)
+        if got:
+            bump_downloads()
+            return True
+        return False
+    finally:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+def pinterest_flow(chat_id, url):
+    """Pinterest, page-first: fetch the pin page (fast, reliable) and
+    work from its own data. Photo pins send at once; video pins get the
+    usual quality picker backed by direct files. Only if the page
+    itself cannot be read do we fall back to the yt-dlp picker."""
+    try:
+        r = requests.get(url, headers=PIN_UA, timeout=45)
+        r.raise_for_status()
+        page_url = r.url
+        data = parse_pin_page(r.text)
+    except Exception as e:
+        print("pin page fetch failed, yt-dlp fallback:", e, flush=True)
+        show_quality_picker(chat_id, url)
+        return
+    if not data["mp4s"] and not data["hls"]:
+        if pinterest_image_fallback(chat_id, url):
+            maybe_send_ad(chat_id)
+            return
+        send_message(chat_id, MEDIA_ERROR)
+        return
+    pm = re.search(r"/pin/(\d+)", page_url)
+    title = data["title"]
+    if not title or title.strip().lower() in ("pinterest", "pinterest video"):
+        title = f"Pinterest video #{pm.group(1)}" if pm else "Pinterest video"
+    sid = media_sid(url)
+    if data["mp4s"]:
+        labels = sorted(data["mp4s"], key=lambda q: int(q.rstrip("p")))
+        PENDING_DIRECT[sid] = {"kind": "mp4", "title": title, "page": page_url,
+                               "urls": data["mp4s"]}
+        qualities = labels + ["Audio"]
+    else:
+        variants, audio_url = {}, None
+        for _try in range(2):
+            try:
+                pr = requests.get(data["hls"], headers=PIN_UA, timeout=30)
+                lines = pr.text.splitlines()
+                for i, ln in enumerate(lines):
+                    if ln.startswith("#EXT-X-MEDIA") and "TYPE=AUDIO" in ln:
+                        um = re.search(r'URI="([^"]+)"', ln)
+                        if um:
+                            audio_url = urllib.parse.urljoin(data["hls"], um.group(1))
+                    elif ln.startswith("#EXT-X-STREAM-INF") and i + 1 < len(lines):
+                        rm = re.search(r"RESOLUTION=\d+x(\d+)", ln)
+                        if rm:
+                            variants[int(rm.group(1))] = urllib.parse.urljoin(
+                                data["hls"], lines[i + 1].strip())
+                if variants:
+                    break
+            except Exception as e:
+                print("pin playlist fetch retry:", e, flush=True)
+                time.sleep(3)
+        labels = [f"{h}p" for h in QUALITIES if h in variants]
+        if not labels:
+            labels = ["Best"]
+            if not variants:
+                variants = {0: data["hls"]}
+        PENDING_DIRECT[sid] = {"kind": "hls", "title": title, "page": page_url,
+                               "hls": data["hls"], "variants": variants,
+                               "audio": audio_url}
+        qualities = labels + ["Audio"]
+    caption = f"🍿 {title}"
+    markup = quality_kb(sid, qualities)
+    sent = False
+    if data["image"]:
+        try:
+            api("sendPhoto", {"chat_id": chat_id, "photo": data["image"],
+                              "caption": caption[:1024], "reply_markup": markup})
+            sent = True
+        except Exception as e:
+            print("pin thumb send failed:", e, flush=True)
+    if not sent:
+        send_message(chat_id, caption, markup=markup)
+
+def show_quality_picker(chat_id, url):
+    """YouTube / Instagram / Pinterest: thumbnail photo, caption
+    "🍿 {title}", quality keyboard. No other text is sent."""
+    if not ytdlp_available():
+        send_message(chat_id, YTDLP_MISSING)
+        return
+    try:
+        info = extract_info(url)
+    except Exception as e:
+        print("extract failed:", e, flush=True)
+        if platform_of(url) == "pinterest" and pinterest_image_fallback(chat_id, url):
+            maybe_send_ad(chat_id)
+            return
+        send_message(chat_id, MEDIA_ERROR)
+        return
+    if is_image_info(info):
+        # Photo post (Instagram picture, Pinterest image pin…): no
+        # quality picker — download and send the picture directly.
+        try:
+            if deliver_image(chat_id, url, info.get("title") or url):
+                maybe_send_ad(chat_id)
+                return
+        except Exception as e:
+            print("image deliver failed:", e, flush=True)
+        send_message(chat_id, MEDIA_ERROR)
+        return
+    title = info.get("title") or url
+    thumb = info.get("thumbnail")
+    qualities = available_qualities(info)
+    sid = media_sid(url)
+    PENDING_MEDIA[sid] = {"url": info.get("webpage_url") or url,
+                          "title": title, "qualities": qualities}
+    caption = f"🍿 {title}"
+    markup = quality_kb(sid, qualities)
+    sent = False
+    if thumb:
+        try:
+            api("sendPhoto", {"chat_id": chat_id, "photo": thumb,
+                              "caption": caption[:1024],
+                              "reply_markup": markup})
+            sent = True
+        except Exception as e:
+            print("sendPhoto thumb failed:", e, flush=True)
+    if not sent:
+        send_message(chat_id, caption, markup=markup)
+
+def do_download(chat_id, sid, quality, message_id=None, is_photo=False):
+    """Quality tap: FIRST edit the picker message (caption becomes
+    "🍿 {title}\\n🔗 {url}\\n📺 {quality}", keyboard removed), THEN
+    download and send the file as a new message."""
+    item = PENDING_MEDIA.get(sid)
+    ditem = PENDING_DIRECT.get(sid)
+    if not item and not ditem:
+        send_message(chat_id, MEDIA_ERROR)
+        return
+    if item:
+        url, title = item["url"], item["title"]
+    else:
+        url, title = ditem["page"], ditem["title"]
+    if message_id:
+        tail = "🎶 Audio" if quality == "Audio" else f"📺 {quality}"
+        new_caption = f"🍿 {title}\n🔗 {url}\n{tail}"
+        try:
+            if is_photo:
+                api("editMessageCaption", {"chat_id": chat_id,
+                                           "message_id": message_id,
+                                           "caption": new_caption[:1024]})
+            else:
+                api("editMessageText", {"chat_id": chat_id,
+                                        "message_id": message_id,
+                                        "text": new_caption})
+        except Exception as e:
+            print("picker edit failed:", e, flush=True)
+    status_id = send_status(chat_id)
+    ok = False
+    try:
+        if ditem is not None:
+            PENDING_DIRECT.pop(sid, None)
+            ok = do_download_direct(chat_id, ditem, quality, title)
+        else:
+            ok = deliver(chat_id, url, quality, caption=title)
+    except Exception as e:
+        print("download failed:", e, flush=True)
+    finally:
+        del_status(chat_id, status_id)
+    if ok:
+        maybe_send_ad(chat_id)
+    else:
+        send_message(chat_id, MEDIA_ERROR)
+
+def tiktok_flow(chat_id, url):
+    """TikTok: NO quality picker. The video is sent directly (best
+    quality, no caption), then a second message whose text is exactly
+    the TikTok video ID with [Play audio | Download] buttons."""
+    if not ytdlp_available():
+        send_message(chat_id, YTDLP_MISSING)
+        return
+    try:
+        info = extract_info(url)
+    except Exception as e:
+        print("tiktok extract failed:", e, flush=True)
+        tiktok_flow_tikwm(chat_id, url)
+        return
+    resolved = info.get("webpage_url") or url
+    video_id = str(info.get("id") or "")
+    if not video_id:
+        m = re.search(r"/video/(\d+)", resolved)
+        video_id = m.group(1) if m else ""
+    if not video_id:
+        tiktok_flow_tikwm(chat_id, url)
+        return
+    PENDING_TIKTOK[video_id] = {"url": resolved}
+    ok = False
+    try:
+        ok = deliver(chat_id, resolved, "Best")
+    except Exception as e:
+        print("tiktok download failed:", e, flush=True)
+    if not ok:
+        tiktok_flow_tikwm(chat_id, url)
+        return
+    maybe_send_ad(chat_id)
+    markup = kb([[btn("Play audio", f"ta:{video_id}"),
+                  btn("Download", f"td:{video_id}")]])
+    send_message(chat_id, video_id, markup=markup)
+
+def tiktok_flow_tikwm(chat_id, url):
+    """Fallback TikTok flow via the tikwm API (used when yt-dlp is
+    blocked/times out): send the no-watermark video directly, then the
+    video-ID message with [Play audio | Download], same as the main flow."""
+    try:
+        data = tikwm_fetch(url)
+    except Exception as e:
+        print("tikwm fetch failed:", e, flush=True)
+        send_message(chat_id, MEDIA_ERROR)
+        return
+    play = data.get("hdplay") or data.get("play")
+    video_id = str(data.get("id") or "")
+    if not play or not video_id:
+        send_message(chat_id, MEDIA_ERROR)
+        return
+    PENDING_TIKTOK[video_id] = {"url": url, "music": data.get("music"),
+                                "play": play}
+    path = None
+    got = None
+    try:
+        path = download_direct(play, "mp4")
+        got = send_downloaded_file(chat_id, path, "Best")
+    except Exception as e:
+        print("tikwm send failed:", e, flush=True)
+    finally:
+        if path and os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+    if not got:
+        send_message(chat_id, MEDIA_ERROR)
+        return
+    kind, file_id = got
+    if file_id:
+        cache = load_cache()
+        cache[f"{url}|Best"] = {"file_id": file_id, "kind": kind}
+        save_cache(cache)
+    bump_downloads()
+    maybe_send_ad(chat_id)
+    markup = kb([[btn("Play audio", f"ta:{video_id}"),
+                  btn("Download", f"td:{video_id}")]])
+    send_message(chat_id, video_id, markup=markup)
+
+def tiktok_url_for(video_id):
+    item = PENDING_TIKTOK.get(video_id)
+    if item:
+        return item["url"]
+    # After a restart the pending map is empty; TikTok resolves by ID.
+    return f"https://www.tiktok.com/@-/video/{video_id}"
+
+# ---------------------------------------------------------------- handlers
+
+def handle_message(msg):
+    chat = msg.get("chat") or {}
+    chat_id = chat.get("id")
+    from_user = msg.get("from") or {}
+    uid = from_user.get("id")
+    if chat.get("type") == "private":
+        track_user(uid, from_user.get("username"))
+    is_owner = bool(OWNER_ID and uid == OWNER_ID)
+    text = (msg.get("text") or "").strip()
+    if not is_owner and maint_on():
+        if chat.get("type") == "private":
+            send_message(chat_id, MAINT_TEXT)
+        return
+
+    # Owner broadcast: the message right after /broadcast.
+    if is_owner and uid in PENDING_BROADCAST and not text.startswith("/"):
+        PENDING_BROADCAST.discard(uid)
+        users = [u for u in load_users() if int(u) != OWNER_ID]
+        ok = 0
+        for u in users:
+            try:
+                api("copyMessage", {"chat_id": int(u), "from_chat_id": chat_id,
+                                    "message_id": msg["message_id"]})
+                ok += 1
+            except Exception:
+                pass
+            time.sleep(0.05)
+        send_message(chat_id, f"📣 Broadcast sent to {ok} of {len(users)} users.")
+        return
+
+    if text.startswith("/start"):
+        # Live-inspected: exactly one message, the welcome text, no markup.
+        send_message(chat_id, WELCOME)
+        return
+    if text.startswith("/subscription"):
+        send_message(chat_id, SUBSCRIPTION_TEXT)
+        return
+    if text.startswith("/stats"):
+        if not is_owner:
+            send_message(chat_id, STATS_DENIED)
+            return
+        users = load_users()
+        s = load_settings()
+        send_message(chat_id,
+                     f"📊 Stats\n\n👥 Users: {len(users)}\n"
+                     f"⬇️ Downloads: {s.get('downloads', 0)}\n"
+                     f"🗄️ Cached files: {len(load_cache())}")
+        return
+    if text.startswith("/broadcast"):
+        if not is_owner:
+            send_message(chat_id, STATS_DENIED)
+            return
+        reply = msg.get("reply_to_message")
+        if reply:  # /broadcast as a reply: copy that message to everyone
+            users = [u for u in load_users() if int(u) != OWNER_ID]
+            ok = 0
+            for u in users:
+                try:
+                    api("copyMessage", {"chat_id": int(u), "from_chat_id": chat_id,
+                                        "message_id": reply["message_id"]})
+                    ok += 1
+                except Exception:
+                    pass
+                time.sleep(0.05)
+            send_message(chat_id, f"📣 Broadcast sent to {ok} of {len(users)} users.")
+        else:
+            PENDING_BROADCAST.add(uid)
+            send_message(chat_id, "📣 Send the broadcast message now (text, photo, video… — it will be copied to all users).")
+        return
+
+    if not text:
+        return  # media-only messages: the original ignores them
+
+    m = URL_RE.search(text)
+    if m:
+        url = m.group(0)
+        status_id = send_status(chat_id)
+        try:
+            plat = platform_of(url)
+            if plat == "tiktok":
+                tiktok_flow(chat_id, url)
+            elif plat == "pinterest":
+                pinterest_flow(chat_id, url)
+            else:
+            # Every other link goes through yt-dlp (1000+ supported
+            # sites: YouTube, Instagram, Facebook, X, Pinterest, Reddit,
+            # Vimeo, Dailymotion, SoundCloud…). Photo posts are detected
+            # inside the picker flow and sent as pictures. A link yt-dlp
+            # cannot handle at all ends in MEDIA_ERROR there.
+                show_quality_picker(chat_id, url)
+        finally:
+            del_status(chat_id, status_id)
+    else:
+        # Plain text -> trilingual fallback (no music search in v3).
+        send_message(chat_id, FALLBACK)
+
+def handle_callback(q):
+    data = q.get("data") or ""
+    msg = q.get("message") or {}
+    chat_id = (msg.get("chat") or {}).get("id")
+    uid = (q.get("from") or {}).get("id")
+    if (msg.get("chat") or {}).get("type") == "private":
+        track_user(uid)
+    if uid != OWNER_ID and maint_on():
+        answer(q["id"], "🛠️ Maintenance")
+        return
+    if data.startswith("q:"):
+        parts = data.split(":", 2)
+        if len(parts) == 3:
+            _, sid, quality = parts
+            answer(q["id"])
+            do_download(chat_id, sid, quality,
+                        message_id=msg.get("message_id"),
+                        is_photo="photo" in msg)
+            return
+    if data.startswith("ta:"):  # TikTok: Play audio
+        video_id = data[3:]
+        answer(q["id"])
+        status_id = send_status(chat_id)
+        ok = False
+        try:
+            ok = deliver(chat_id, tiktok_url_for(video_id), "Audio")
+        except Exception as e:
+            print("tiktok audio failed:", e, flush=True)
+        if not ok:  # fallback: the music URL captured from tikwm
+            item = PENDING_TIKTOK.get(video_id) or {}
+            music = item.get("music")
+            if music:
+                path = None
+                try:
+                    path = download_direct(music, "mp3")
+                    ok = bool(send_downloaded_file(chat_id, path, "Audio"))
+                except Exception as e:
+                    print("tikwm audio failed:", e, flush=True)
+                finally:
+                    if path and os.path.exists(path):
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+        del_status(chat_id, status_id)
+        if not ok:
+            send_message(chat_id, MEDIA_ERROR)
+        return
+    if data.startswith("td:"):  # TikTok: Download (re-send the video)
+        video_id = data[3:]
+        answer(q["id"])
+        status_id = send_status(chat_id)
+        ok = False
+        try:
+            ok = deliver(chat_id, tiktok_url_for(video_id), "Best")
+        except Exception as e:
+            print("tiktok re-send failed:", e, flush=True)
+        if not ok:  # fallback: the direct play URL captured from tikwm
+            item = PENDING_TIKTOK.get(video_id) or {}
+            play = item.get("play")
+            if play:
+                path = None
+                try:
+                    path = download_direct(play, "mp4")
+                    ok = bool(send_downloaded_file(chat_id, path, "Best"))
+                except Exception as e:
+                    print("tikwm re-send failed:", e, flush=True)
+                finally:
+                    if path and os.path.exists(path):
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
+        del_status(chat_id, status_id)
+        if not ok:
+            send_message(chat_id, MEDIA_ERROR)
+        return
+    answer(q["id"])
+
+# ---------------------------------------------------------------- startup / loop
+
+def apply_startup_branding():
+    """Command menu: ONLY /start and /subscription (live-inspected).
+    setMyDescription fires only when settings.json apply_branding=true."""
+    try:
+        api("setMyCommands", {"commands": [
+            {"command": "start", "description": "🔄 Start"},
+            {"command": "subscription", "description": "📵 Disable ads"},
+        ]})
+        print("setMyCommands OK", flush=True)
+    except Exception as e:
+        print("setMyCommands failed:", e, flush=True)
+    if load_settings().get("apply_branding"):
+        try:
+            api("setMyDescription", {"description": BOT_DESCRIPTION})
+            print("setMyDescription OK", flush=True)
+        except Exception as e:
+            print("setMyDescription failed:", e, flush=True)
+
+def main():
+    apply_startup_branding()
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    offset = 0
+    print("All Saver clone v3 polling…", flush=True)
+    while True:
+        try:
+            res = api("getUpdates", {"offset": offset, "timeout": 30,
+                                     "allowed_updates": ["message", "callback_query"]},
+                      timeout=40)
+            for upd in res.get("result", []):
+                offset = upd["update_id"] + 1
+                try:
+                    if "message" in upd:
+                        handle_message(upd["message"])
+                    elif "callback_query" in upd:
+                        handle_callback(upd["callback_query"])
+                except Exception as e:
+                    print("handler error:", e, flush=True)
+        except Exception as e:
+            print("poll error:", e, flush=True)
+            time.sleep(5)
+
+def _health_server():
+    # Render free Web Service: tiny health endpoint on $PORT so the
+    # service binds a port and an external pinger can keep it awake.
+    port = os.environ.get("PORT")
+    if not port:
+        return
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"ok")
+        def log_message(self, *a):
+            pass
+    try:
+        HTTPServer(("0.0.0.0", int(port)), _H).serve_forever()
+    except Exception as e:
+        print("health server error:", e, flush=True)
+
+if __name__ == "__main__":
+    import threading
+    threading.Thread(target=_health_server, daemon=True).start()
+    main()
