@@ -313,6 +313,29 @@ _COOKIES = os.environ.get("YT_COOKIES_FILE", "").strip() or os.path.join(BASE_DI
 if os.path.exists(_COOKIES):
     BASE_YDL_OPTS["cookiefile"] = _COOKIES
 
+# Instagram serves logged-out visitors an empty shell now, so its
+# extractor needs a logged-in session. IG_COOKIES (raw Netscape-format
+# export, set as an env var on Render) is written to a file at startup
+# and passed to yt-dlp for Instagram URLs only.
+_IG_COOKIES_FILE = None
+_ig_raw = os.environ.get("IG_COOKIES", "").strip()
+if _ig_raw:
+    try:
+        _IG_COOKIES_FILE = os.path.join(BASE_DIR, "ig_cookies.txt")
+        with open(_IG_COOKIES_FILE, "w", encoding="utf-8") as fh:
+            fh.write(_ig_raw)
+    except Exception as e:
+        print("IG_COOKIES write failed:", e, flush=True)
+        _IG_COOKIES_FILE = None
+
+def _opts_for(url, base):
+    """Copy of base yt-dlp opts, with the Instagram session attached
+    when the URL is Instagram."""
+    opts = dict(base)
+    if _IG_COOKIES_FILE and "instagram." in (url or ""):
+        opts["cookiefile"] = _IG_COOKIES_FILE
+    return opts
+
 def _retry_plan(url):
     """(attempts, sleeps) for extract/download retries. Pinterest cuts
     connections in bursts through this egress (owner report 2026-12-09:
@@ -339,7 +362,7 @@ def extract_info(url):
     last = None
     for attempt in range(attempts):
         try:
-            with _ydl(dict(BASE_YDL_OPTS)) as ydl:
+            with _ydl(_opts_for(url, BASE_YDL_OPTS)) as ydl:
                 return ydl.extract_info(url, download=False)
         except Exception as e:
             last = e
@@ -464,6 +487,8 @@ def download_media(url, quality):
                if h else "bv*+ba/b")
         opts = dict(BASE_YDL_OPTS, format=fmt, outtmpl=outtmpl,
                     merge_output_format="mp4")
+    if _IG_COOKIES_FILE and "instagram." in (url or ""):
+        opts["cookiefile"] = _IG_COOKIES_FILE
     attempts, sleeps = _retry_plan(url)
     last = None
     for attempt in range(attempts):
