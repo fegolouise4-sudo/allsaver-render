@@ -1287,7 +1287,7 @@ def handle_channel_post(msg):
     try:
         if msg.get("chat", {}).get("id") == -1004467532931:
             import random
-            emoji = random.choice(["❤️", "🔥", "👍", "🥰", "👏", "😱", "🤩", "💯", "🤣", "🍓", "😇", "🤗", "😘", "😎", "💘"])
+            emoji = random.choice(["❤️", "🔥", "👍", "🥰", "👏", "😱", "🤩", "💯", "🤯", "🍓", "😇", "🤗", "😘", "😎", "💘"])
             api("setMessageReaction", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"],
                                        "reaction": [{"type": "emoji", "emoji": emoji}]})
     except Exception:
