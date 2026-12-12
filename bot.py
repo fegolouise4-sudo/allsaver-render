@@ -1686,6 +1686,39 @@ def send_quran_video(chat_id, uid):
                      kb([[btn("تغيير 🔄", "quran:next")]]))
     _save_json(QURAN_STATE_PATH, st)
 
+# Forced-subscription gate (owner order 2026-12-12: «هاذ لحاجة لازم تكون
+# على قاع البوتات» — a non-subscriber must be stopped on every bot).
+# Live getChatMember re-check on EVERY private interaction, so leaving
+# the channel blocks the very next message. Owner + his second account
+# bypass. @svdzbot is a channel admin, so verification works.
+GATE_CHANNEL = "@sofaineroboot"
+GATE_NAME = "📚🔍|تطبيقات وأدوات"
+GATE_LINK = "https://t.me/sofaineroboot"
+_GATE_OWNERS = (8973322722, 6098864857)
+
+def _gate_ok(uid):
+    if uid in _GATE_OWNERS:
+        return True
+    try:
+        r = api("getChatMember", {"chat_id": GATE_CHANNEL, "user_id": uid})
+        res = r.get("result") or {}
+        st = res.get("status")
+        return st in ("member", "administrator", "creator") or \
+            (st == "restricted" and res.get("is_member"))
+    except Exception:
+        return False
+
+def _gate_screen(chat_id):
+    send_message(
+        chat_id,
+        "⚠️ يجب عليك الانضمام إلى القناة أولاً:\n"
+        f"📢 {GATE_NAME}\n"
+        "— بعد الانضمام، اضغط الزر أدناه للتحقق.",
+        markup={"inline_keyboard": [
+            [{"text": "📢 " + GATE_CHANNEL, "url": GATE_LINK}],
+            [{"text": "✅ تحققت من الانضمام", "callback_data": "gate:verify"}],
+        ]})
+
 def handle_message(msg):
     chat = msg.get("chat") or {}
     chat_id = chat.get("id")
@@ -1698,6 +1731,9 @@ def handle_message(msg):
     if not is_owner and maint_on():
         if chat.get("type") == "private":
             send_message(chat_id, MAINT_TEXT)
+        return
+    if chat.get("type") == "private" and not _gate_ok(uid):
+        _gate_screen(chat_id)
         return
 
     # Owner broadcast: the message right after /broadcast.
@@ -1791,6 +1827,17 @@ def handle_callback(q):
         track_user(uid)
     if uid != OWNER_ID and maint_on():
         answer(q["id"], "🛠️ Maintenance")
+        return
+    if data == "gate:verify":
+        if _gate_ok(uid):
+            answer(q["id"], "✅ تم التحقق بنجاح")
+            send_message(chat_id, WELCOME)
+        else:
+            answer(q["id"], "❌ لم تنضم إلى القناة بعد")
+        return
+    if (msg.get("chat") or {}).get("type") == "private" and not _gate_ok(uid):
+        answer(q["id"], "⚠️ اشترك في القناة أولاً")
+        _gate_screen(chat_id)
         return
     if data == "quran:next":
         answer(q["id"])
