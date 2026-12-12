@@ -117,7 +117,7 @@ except ValueError:
 # ---------------------------------------------------------------- confirmed texts (v3, live-inspected 2026-11-27)
 
 # /start reply — byte-exact, sent with no buttons / no keyboard.
-WELCOME = "🤍 Hi! This is a bot for downloading videos/photos/audio from popular social networks.\nHow to use it:\n1. Log into one of the social networks.\n2. Choose an interesting video/photo.\n3. Click the \"Copy link\" button.\n4. Send the link to the bot and get the downloaded file!\n🔗 The bot can download from:\n• YouTube\n• Instagram\n• TikTok\n• Pinterest\n💳 Turn off the ads\n/subscription"
+WELCOME = "🤍 Hi! This is a bot for downloading videos/photos/audio from popular social networks.\nHow to use it:\n1. Log into one of the social networks.\n2. Choose an interesting video/photo.\n3. Click the \"Copy link\" button.\n4. Send the link to the bot and get the downloaded file!\n🔗 The bot can download from:\n• YouTube\n• Instagram\n• TikTok\n• Pinterest\n🎬 فيديوهات مونتاج قرآن\n/quran"
 
 # Answer to plain text and to unsupported-platform links — byte-exact
 # trilingual (Russian / English / Uzbek) fallback.
@@ -1294,6 +1294,145 @@ def handle_channel_post(msg):
         pass
 
 
+
+# ---------------------------------------------------------------- quran montage videos
+# Owner order 2026-12-12: replace the /subscription menu button with
+# «فيديوهات مونتاج قرآن» — nature clips (no text/watermark) served one at a
+# time with a تغيير button, never repeating per user; «انتهى» when exhausted.
+QURAN_VIDEOS = [
+    'coverr-a-breathtaking-view-of-the-horizon-behind-hills-and-trees-5078',
+    'coverr-a-green-mountain-4652',
+    'coverr-a-hill-over-the-clouds-7754',
+    'coverr-a-lake-near-a-forest-6426',
+    'coverr-a-road-that-goes-through-a-forest-2028',
+    'coverr-a-road-through-the-hills-6377',
+    'coverr-a-trail-in-the-mountains-8373',
+    'coverr-a-view-of-a-river-8460',
+    'coverr-a-view-of-the-lake-2273',
+    'coverr-above-a-misty-forest-518',
+    'coverr-aerial-panning-shot-of-a-beautiful-valley-1114',
+    'coverr-beautiful-mountains-6520',
+    'coverr-coniferous-forest-9381',
+    'coverr-countryside-landscape-6848',
+    'coverr-curvy-mountain-road-9336',
+    'coverr-dark-forest-1109',
+    'coverr-drone-shot-of-salta-argentina-1151',
+    'coverr-edge-of-a-rocky-mountain-7100',
+    'coverr-evening-by-the-lake-6142',
+    'coverr-evergreen-hill-2693',
+    'coverr-fields-trees-and-mountains-637',
+    'coverr-foggy-forest-8688',
+    'coverr-foggy-mountains-in-sao-vicente-portugal-4171',
+    'coverr-footpath-in-the-rainforest-9968',
+    'coverr-forest-covered-by-a-thick-fog-3180',
+    'coverr-forest-landscape-8507',
+    'coverr-friends-hanging-out-in-the-forest-4618',
+    'coverr-friends-riding-on-a-skateboard-on-a-road-in-the-forest-5233',
+    'coverr-friends-skateboarding-on-the-road-in-a-forest-8641',
+    'coverr-girl-walks-in-a-forest-575',
+    'coverr-green-cabbage-field-near-the-forest-2770',
+    'coverr-green-coconuts-7364',
+    'coverr-green-forest-3334',
+    'coverr-green-grass-in-the-forest-1378',
+    'coverr-green-mountains-in-portugal-3766',
+    'coverr-green-outdoor-gym-equipment-6307',
+    'coverr-hiking-through-the-mountains-1755',
+    'coverr-lake-in-raglan-new-zealand-7639',
+    'coverr-landscape-in-california-4605',
+    'coverr-lush-green-mountain-pathway',
+    'coverr-mini-waterfall-in-estoril-portugal-261',
+    'coverr-misty-landscape-in-fanal-madeira-island-8410',
+    'coverr-misty-mountain-road-journey',
+    'coverr-misty-mountains-in-salta-argentina-8076',
+    'coverr-moss-and-grass-in-the-forest-1188',
+    'coverr-motorcyclists-riding-together-on-a-downhill-road-2896',
+    'coverr-mountain-landscape-in-tierra-del-fuego-argentina-7777',
+    'coverr-mountain-top-trail-9791',
+    'coverr-mountain-tops-734',
+    'coverr-mountain-tops-9327',
+    'coverr-mountain-valley-landscape-9973',
+    'coverr-mountains-covered-in-greenery-6694',
+    'coverr-mountains-covered-with-fog-1363',
+    'coverr-mountains-in-fanal-madeira-island-6802',
+    'coverr-mountains-in-lake-tekapo-new-zealand-5006',
+    'coverr-mountains-in-nevada-3643',
+    'coverr-mountains-in-sao-vicente-madeira-island-6890',
+    'coverr-mountains-in-sao-vicente-portugal-8437',
+    'coverr-mountains-surrounding-the-river-2439',
+    'coverr-overlooking-the-mountains-8002',
+    'coverr-palm-trees-forests-555',
+    'coverr-photographing-a-waterfall-5474',
+    'coverr-pine-trees-on-a-mountainside-5839',
+    'coverr-premium-a-guy-using-a-drone-on-his-terrace-6394',
+    'coverr-premium-flowing-river-1924',
+    'coverr-premium-fog-covered-mountains-7017',
+    'coverr-premium-green-islands-3598',
+    'coverr-premium-taking-a-drone-out-of-its-bag-4409',
+    'coverr-premium-wind-blowing-the-grass-by-the-mountains-6640',
+    'coverr-riding-a-skateboard-on-the-road-in-a-forest-7315',
+    'coverr-river-between-mountains-8046',
+    'coverr-river-in-a-forest-3965',
+    'coverr-river-in-the-mountains-3803',
+    'coverr-river-surrounded-by-mountains-425',
+    'coverr-road-in-the-forest-8475',
+    'coverr-road-in-the-mountains-7132',
+    'coverr-road-through-the-forest-9785',
+    'coverr-rocks-by-the-lake-5494',
+    'coverr-rocky-landscape-in-salta-argentina-9348',
+    'coverr-rocky-mountains-1692',
+    'coverr-rocky-mountains-in-nevada-2862',
+    'coverr-rocky-river-8609',
+    'coverr-rocky-waterfall-9368',
+    'coverr-running-down-a-hill-9842',
+    'coverr-running-up-a-hill-4927',
+    'coverr-running-up-a-road-on-a-mountain-6724',
+    'coverr-salta-landscape-4456',
+    'coverr-sandstone-cliffs-2173',
+    'coverr-silhouette-near-a-waterfall-3774',
+    'coverr-slow-motion-waterfall-7808',
+    'coverr-soaring-above-the-clouds-and-mountains',
+    'coverr-stones-by-the-waterfall-6017',
+    'coverr-temp-5wwxgen-2-2011140837-an-aerial-drone-shot-abandoned-m-5mp4-8584',
+    'coverr-the-coast-next-to-mountains-in-sao-vicente-portugal-2357',
+    'coverr-the-lake-on-a-sunny-day-3051',
+    'coverr-the-misty-mountains-7980',
+    'coverr-tourist-on-a-mountain-range-9753',
+    'coverr-trail-between-the-green-mountains-in-argentina-2955',
+    'coverr-trees-in-the-misty-forest-442',
+    'coverr-trees-on-the-mountains-6503',
+    'coverr-trees-on-the-mountains-in-fanal-madeira-island-2661',
+    'coverr-trees-with-green-leaves-in-the-park-1669',
+]
+QURAN_STATE_PATH = os.path.join(BASE_DIR, "quran_state.json")
+
+def _quran_state():
+    return _load_json(QURAN_STATE_PATH, {"seen": {}, "file_ids": {}})
+
+def send_quran_video(chat_id, uid):
+    st = _quran_state()
+    seen = st["seen"].setdefault(str(uid), [])
+    remaining = [s for s in QURAN_VIDEOS if s not in seen]
+    if not remaining:
+        send_message(chat_id, "انتهى ✅\nشفت الفيديوهات كامل (%d/%d)" % (len(seen), len(QURAN_VIDEOS)))
+        return
+    import random
+    slug = random.choice(remaining)
+    seen.append(slug)
+    video = st["file_ids"].get(slug) or ("https://cdn.coverr.co/videos/%s/720p.mp4" % slug)
+    try:
+        r = api("sendVideo", {"chat_id": chat_id, "video": video,
+                "caption": "🎬 فيديو مونتاج قرآن (%d/%d)" % (len(seen), len(QURAN_VIDEOS)),
+                "reply_markup": kb([[btn("تغيير 🔄", "quran:next")]])})
+        fid = (((r.get("result") or {}).get("video") or {}).get("file_id"))
+        if fid:
+            st["file_ids"][slug] = fid
+    except Exception as e:
+        print("quran video failed:", e, flush=True)
+        seen.remove(slug)
+        send_message(chat_id, "⚠️ صرا مشكل، عاود اضغط تغيير",
+                     kb([[btn("تغيير 🔄", "quran:next")]]))
+    _save_json(QURAN_STATE_PATH, st)
+
 def handle_message(msg):
     chat = msg.get("chat") or {}
     chat_id = chat.get("id")
@@ -1328,8 +1467,8 @@ def handle_message(msg):
         # Live-inspected: exactly one message, the welcome text, no markup.
         send_message(chat_id, WELCOME)
         return
-    if text.startswith("/subscription"):
-        send_message(chat_id, SUBSCRIPTION_TEXT)
+    if text.startswith("/quran"):
+        send_quran_video(chat_id, uid)
         return
     if text.startswith("/stats"):
         if not is_owner:
@@ -1399,6 +1538,10 @@ def handle_callback(q):
         track_user(uid)
     if uid != OWNER_ID and maint_on():
         answer(q["id"], "🛠️ Maintenance")
+        return
+    if data == "quran:next":
+        answer(q["id"])
+        send_quran_video(chat_id, uid)
         return
     if data.startswith("q:"):
         parts = data.split(":", 2)
@@ -1477,7 +1620,7 @@ def apply_startup_branding():
     try:
         api("setMyCommands", {"commands": [
             {"command": "start", "description": "🔄 Start"},
-            {"command": "subscription", "description": "📵 Disable ads"},
+            {"command": "quran", "description": "🎬 فيديوهات مونتاج قرآن"},
         ]})
         print("setMyCommands OK", flush=True)
     except Exception as e:
