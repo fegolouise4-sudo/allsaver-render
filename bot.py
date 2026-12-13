@@ -117,7 +117,7 @@ except ValueError:
 # ---------------------------------------------------------------- confirmed texts (v3, live-inspected 2026-11-27)
 
 # /start reply — byte-exact, sent with no buttons / no keyboard.
-WELCOME = "🤍 Hi! This is a bot for downloading videos/photos/audio from popular social networks.\nHow to use it:\n1. Log into one of the social networks.\n2. Choose an interesting video/photo.\n3. Click the \"Copy link\" button.\n4. Send the link to the bot and get the downloaded file!\n🔗 The bot can download from:\n• YouTube\n• Instagram\n• TikTok\n• Pinterest\n🎬 فيديوهات مونتاج قرآن\n/quran"
+WELCOME = "🤍 Hi! This is a bot for downloading videos/photos/audio from popular social networks.\nHow to use it:\n1. Log into one of the social networks.\n2. Choose an interesting video/photo.\n3. Click the \"Copy link\" button.\n4. Send the link to the bot and get the downloaded file!\n🔗 The bot can download from:\n• YouTube\n• Instagram\n• TikTok\n• Pinterest\n🎬 فيديوهات مونتاج قرآن\n/quran\n📿 فيديوهات قرآن جاهزة للنشر\n/ready"
 
 # Answer to plain text and to unsupported-platform links — byte-exact
 # trilingual (Russian / English / Uzbek) fallback.
@@ -1686,6 +1686,162 @@ def send_quran_video(chat_id, uid):
                      kb([[btn("تغيير 🔄", "quran:next")]]))
     _save_json(QURAN_STATE_PATH, st)
 
+# ---------------------------------------------------------------- ready quran videos
+# Owner order 2026-12-13: «ديرله زر في بوت تحميل» — ready-to-publish Quran
+# videos (recitation already on them, nature scenery, rounded corners, NO
+# text), served one at a time with a تغيير button, never repeating per
+# user; «انتهى» when exhausted. Pool = 100 frame-checked TikTok videos
+# (@.quran1033 + @b.__7n). First serve downloads watermark-free via
+# yt-dlp, then the Telegram file_id is cached in the state file.
+READY_QURAN_VIDEOS = [
+    'https://www.tiktok.com/@.quran1033/video/7718779839339154696',
+    'https://www.tiktok.com/@.quran1033/video/7718696511223172360',
+    'https://www.tiktok.com/@.quran1033/video/7718488490291399944',
+    'https://www.tiktok.com/@.quran1033/video/7718406907706232082',
+    'https://www.tiktok.com/@.quran1033/video/7718330280381009204',
+    'https://www.tiktok.com/@.quran1033/video/7717979982768639239',
+    'https://www.tiktok.com/@.quran1033/video/7717737369465670964',
+    'https://www.tiktok.com/@.quran1033/video/7717608974652149010',
+    'https://www.tiktok.com/@.quran1033/video/7717365140152192263',
+    'https://www.tiktok.com/@.quran1033/video/7717215054671777031',
+    'https://www.tiktok.com/@.quran1033/video/7716999114679979271',
+    'https://www.tiktok.com/@.quran1033/video/7716861244572962066',
+    'https://www.tiktok.com/@.quran1033/video/7716624304753937672',
+    'https://www.tiktok.com/@.quran1033/video/7716487926221262087',
+    'https://www.tiktok.com/@.quran1033/video/7716254455099919623',
+    'https://www.tiktok.com/@.quran1033/video/7716131236455927047',
+    'https://www.tiktok.com/@.quran1033/video/7715891702397013266',
+    'https://www.tiktok.com/@.quran1033/video/7715732495823605000',
+    'https://www.tiktok.com/@.quran1033/video/7715508658469080327',
+    'https://www.tiktok.com/@.quran1033/video/7715345977766448392',
+    'https://www.tiktok.com/@.quran1033/video/7715132488741326088',
+    'https://www.tiktok.com/@.quran1033/video/7715070660128607496',
+    'https://www.tiktok.com/@.quran1033/video/7714982538963356935',
+    'https://www.tiktok.com/@.quran1033/video/7714793491196366087',
+    'https://www.tiktok.com/@.quran1033/video/7714709113120312584',
+    'https://www.tiktok.com/@.quran1033/video/7714609253801037063',
+    'https://www.tiktok.com/@.quran1033/video/7714403225658559752',
+    'https://www.tiktok.com/@.quran1033/video/7714315680702647560',
+    'https://www.tiktok.com/@.quran1033/video/7714235778091568436',
+    'https://www.tiktok.com/@.quran1033/video/7714044499932024072',
+    'https://www.tiktok.com/@.quran1033/video/7713953283198520584',
+    'https://www.tiktok.com/@.quran1033/video/7713869370451414279',
+    'https://www.tiktok.com/@.quran1033/video/7713650321934781704',
+    'https://www.tiktok.com/@.quran1033/video/7713489779744148737',
+    'https://www.tiktok.com/@.quran1033/video/7713314128672083207',
+    'https://www.tiktok.com/@.quran1033/video/7713048759482977544',
+    'https://www.tiktok.com/@.quran1033/video/7712931575750544658',
+    'https://www.tiktok.com/@.quran1033/video/7712786784366677266',
+    'https://www.tiktok.com/@.quran1033/video/7712543890812800274',
+    'https://www.tiktok.com/@.quran1033/video/7712404460030479623',
+    'https://www.tiktok.com/@.quran1033/video/7712194408384630024',
+    'https://www.tiktok.com/@.quran1033/video/7712099813784964359',
+    'https://www.tiktok.com/@.quran1033/video/7712045279196859656',
+    'https://www.tiktok.com/@.quran1033/video/7711805016947903751',
+    'https://www.tiktok.com/@.quran1033/video/7711646185169194247',
+    'https://www.tiktok.com/@.quran1033/video/7711427694562381064',
+    'https://www.tiktok.com/@.quran1033/video/7711277731949890823',
+    'https://www.tiktok.com/@.quran1033/video/7711069227825859858',
+    'https://www.tiktok.com/@.quran1033/video/7710901716371180818',
+    'https://www.tiktok.com/@.quran1033/video/7710683766913535284',
+    'https://www.tiktok.com/@.quran1033/video/7710527359673224456',
+    'https://www.tiktok.com/@.quran1033/video/7710338199867936007',
+    'https://www.tiktok.com/@.quran1033/video/7710188969740324104',
+    'https://www.tiktok.com/@.quran1033/video/7709966340169387272',
+    'https://www.tiktok.com/@.quran1033/video/7709874439768362248',
+    'https://www.tiktok.com/@.quran1033/video/7709788298847276295',
+    'https://www.tiktok.com/@.quran1033/video/7709564971910286599',
+    'https://www.tiktok.com/@.quran1033/video/7709501438379969799',
+    'https://www.tiktok.com/@.quran1033/video/7709416113465003282',
+    'https://www.tiktok.com/@.quran1033/video/7709191292923825426',
+    'https://www.tiktok.com/@.quran1033/video/7709128739606580488',
+    'https://www.tiktok.com/@.quran1033/video/7709049603504590098',
+    'https://www.tiktok.com/@.quran1033/video/7708835919767588103',
+    'https://www.tiktok.com/@.quran1033/video/7708680733094677767',
+    'https://www.tiktok.com/@.quran1033/video/7708452584876526866',
+    'https://www.tiktok.com/@.quran1033/video/7708324837462117639',
+    'https://www.tiktok.com/@.quran1033/video/7708066217604549896',
+    'https://www.tiktok.com/@.quran1033/video/7707966174792781064',
+    'https://www.tiktok.com/@.quran1033/video/7707721786980338951',
+    'https://www.tiktok.com/@.quran1033/video/7707665033949449479',
+    'https://www.tiktok.com/@.quran1033/video/7707559715605171464',
+    'https://www.tiktok.com/@.quran1033/video/7707332334462192903',
+    'https://www.tiktok.com/@.quran1033/video/7707253711797603636',
+    'https://www.tiktok.com/@.quran1033/video/7706963897810537736',
+    'https://www.tiktok.com/@.quran1033/video/7706876155705478407',
+    'https://www.tiktok.com/@.quran1033/video/7706587705517395208',
+    'https://www.tiktok.com/@.quran1033/video/7706512508156202247',
+    'https://www.tiktok.com/@.quran1033/video/7706224586651634962',
+    'https://www.tiktok.com/@.quran1033/video/7706142223661878546',
+    'https://www.tiktok.com/@.quran1033/video/7705845052660092168',
+    'https://www.tiktok.com/@.quran1033/video/7705794536974372103',
+    'https://www.tiktok.com/@.quran1033/video/7705710218138733842',
+    'https://www.tiktok.com/@.quran1033/video/7705492487493766418',
+    'https://www.tiktok.com/@.quran1033/video/7705422429430074632',
+    'https://www.tiktok.com/@.quran1033/video/7705331962520587528',
+    'https://www.tiktok.com/@.quran1033/video/7705122363972537618',
+    'https://www.tiktok.com/@.quran1033/video/7705059828233735432',
+    'https://www.tiktok.com/@.quran1033/video/7704968574267395329',
+    'https://www.tiktok.com/@.quran1033/video/7704737718831484178',
+    'https://www.tiktok.com/@.quran1033/video/7704658684609285384',
+    'https://www.tiktok.com/@.quran1033/video/7704370243388329224',
+    'https://www.tiktok.com/@.quran1033/video/7704284958378003719',
+    'https://www.tiktok.com/@.quran1033/video/7704019533895765256',
+    'https://www.tiktok.com/@.quran1033/video/7703907703147613447',
+    'https://www.tiktok.com/@.quran1033/video/7703632296963804423',
+    'https://www.tiktok.com/@.quran1033/video/7703544281562123538',
+    'https://www.tiktok.com/@.quran1033/video/7703266336281169170',
+    'https://www.tiktok.com/@.quran1033/video/7703123253354663175',
+    'https://www.tiktok.com/@.quran1033/video/7702918183543426312',
+    'https://www.tiktok.com/@.quran1033/video/7702743640656858376',
+]
+READY_STATE_PATH = os.path.join(BASE_DIR, "ready_quran_state.json")
+
+def send_ready_quran_video(chat_id, uid):
+    st = _load_json(READY_STATE_PATH, {"seen": {}, "file_ids": {}})
+    seen = st["seen"].setdefault(str(uid), [])
+    remaining = [u for u in READY_QURAN_VIDEOS if u not in seen]
+    if not remaining:
+        send_message(chat_id, "انتهى ✅\nشفت الفيديوهات كامل")
+        return
+    url = random.choice(remaining)
+    seen.append(url)
+    markup = kb([[btn("تغيير 🔄", "ready:next")]])
+    fid = st["file_ids"].get(url)
+    try:
+        if fid:
+            r = api("sendVideo", {"chat_id": chat_id, "video": fid,
+                    "width": 1280, "height": 720, "supports_streaming": True,
+                    "caption": "📿 فيديو قرآن جاهز للنشر",
+                    "reply_markup": markup})
+        else:
+            status_id = send_status(chat_id)
+            path = None
+            try:
+                path = download_media(url, "Best")
+                with open(path, "rb") as fh:
+                    r = api("sendVideo",
+                            {"chat_id": chat_id, "width": "1280",
+                             "height": "720", "supports_streaming": "true",
+                             "caption": "📿 فيديو قرآن جاهز للنشر",
+                             "reply_markup": json.dumps(markup)},
+                            timeout=300, files={"video": fh})
+            finally:
+                del_status(chat_id, status_id)
+                if path and os.path.exists(path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+        fid = (((r.get("result") or {}).get("video") or {}).get("file_id"))
+        if fid:
+            st["file_ids"][url] = fid
+    except Exception as e:
+        print("ready quran video failed:", e, flush=True)
+        seen.remove(url)
+        send_message(chat_id, "⚠️ صرا مشكل، عاود اضغط تغيير", markup)
+    _save_json(READY_STATE_PATH, st)
+
 # Forced-subscription gate (owner order 2026-12-12: «هاذ لحاجة لازم تكون
 # على قاع البوتات» — a non-subscriber must be stopped on every bot).
 # Live getChatMember re-check on EVERY private interaction, so leaving
@@ -1753,11 +1909,14 @@ def handle_message(msg):
         return
 
     if text.startswith("/start"):
-        # Live-inspected: exactly one message, the welcome text, no markup.
-        send_message(chat_id, WELCOME)
+        send_message(chat_id, WELCOME,
+                     kb([[btn("📿 فيديوهات قرآن جاهزة للنشر", "ready:next")]]))
         return
     if text.startswith("/quran"):
         send_quran_video(chat_id, uid)
+        return
+    if text.startswith("/ready"):
+        send_ready_quran_video(chat_id, uid)
         return
     if text.startswith("/stats"):
         if not is_owner:
@@ -1831,7 +1990,8 @@ def handle_callback(q):
     if data == "gate:verify":
         if _gate_ok(uid):
             answer(q["id"], "✅ تم التحقق بنجاح")
-            send_message(chat_id, WELCOME)
+            send_message(chat_id, WELCOME,
+                         kb([[btn("📿 فيديوهات قرآن جاهزة للنشر", "ready:next")]]))
         else:
             answer(q["id"], "❌ لم تنضم إلى القناة بعد")
         return
@@ -1842,6 +2002,10 @@ def handle_callback(q):
     if data == "quran:next":
         answer(q["id"])
         send_quran_video(chat_id, uid)
+        return
+    if data == "ready:next":
+        answer(q["id"])
+        send_ready_quran_video(chat_id, uid)
         return
     if data.startswith("q:"):
         parts = data.split(":", 2)
@@ -1921,6 +2085,7 @@ def apply_startup_branding():
         api("setMyCommands", {"commands": [
             {"command": "start", "description": "🔄 Start"},
             {"command": "quran", "description": "🎬 فيديوهات مونتاج قرآن"},
+            {"command": "ready", "description": "📿 فيديوهات قرآن جاهزة للنشر"},
         ]})
         print("setMyCommands OK", flush=True)
     except Exception as e:
