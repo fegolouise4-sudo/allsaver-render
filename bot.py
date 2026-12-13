@@ -90,9 +90,17 @@ MAINT_KEY = "allsaver"
 MAINT_TEXT = "🛠️ The bot is under maintenance — back soon."
 
 def maint_on(key=None):
+    # Shared VM flags file (when present) OR this bot's own
+    # settings.json flag — the latter is what the /admin panel
+    # toggles on Render, where ~/workspace does not exist.
     try:
         with open(MAINT_PATH, encoding="utf-8") as fh:
-            return bool(json.load(fh).get(key or MAINT_KEY))
+            if json.load(fh).get(key or MAINT_KEY):
+                return True
+    except Exception:
+        pass
+    try:
+        return bool(load_settings().get("maintenance"))
     except Exception:
         return False
 
@@ -113,6 +121,11 @@ try:
         OWNER_ID = _owner_env
 except ValueError:
     pass
+
+SECOND_OWNER_ID = 6098864857  # @claroak — owner's second account
+
+def is_owner(uid):
+    return uid in (OWNER_ID, SECOND_OWNER_ID)
 
 # ---------------------------------------------------------------- confirmed texts (v3, live-inspected 2026-11-27)
 
@@ -185,6 +198,7 @@ def load_settings():
     s.setdefault("ad_text", "")
     s.setdefault("apply_branding", False)
     s.setdefault("downloads", 0)
+    s.setdefault("maintenance", False)
     return s
 
 def bump_downloads():
@@ -264,6 +278,68 @@ def del_status(chat_id, mid):
             api("deleteMessage", {"chat_id": chat_id, "message_id": mid})
         except Exception:
             pass
+
+# ---------------------------------------------------------------- admin panel
+# Owner-only /admin (order 2026-12-13 «ديرلي لوحة ادمن للبوتات لي
+# مفيهمش»): buttons over the existing /stats, /broadcast and
+# maintenance machinery.
+
+def admin_kb():
+    maint = "🛠️ الصيانة: مشغّلة ⏸" if maint_on() else "🛠️ الصيانة: طافية ▶️"
+    return kb([
+        [btn("📊 الإحصائيات", "adm:stats"),
+         btn("📣 إذاعة", "adm:broadcast")],
+        [btn(maint, "adm:maint")],
+        [btn("🔄 تحديث", "adm:home")]])
+
+def admin_home_text():
+    s = load_settings()
+    return ("🛠️ لوحة الأدمن — بوت التحميل 📥\n\n"
+            f"👥 المستخدمين: {len(load_users())}\n"
+            f"⬇️ التحميلات: {s.get('downloads', 0)}\n"
+            f"🗄️ ملفات محفوظة: {len(load_cache())}\n"
+            f"🛠️ الصيانة: {'مشغّلة ⏸' if maint_on() else 'طافية ▶️'}")
+
+def _edit_or_send(chat_id, msg_id, text, markup):
+    if msg_id:
+        try:
+            api("editMessageText", {"chat_id": chat_id,
+                                    "message_id": msg_id,
+                                    "text": text,
+                                    "reply_markup": markup})
+            return
+        except Exception:
+            pass
+    send_message(chat_id, text, markup)
+
+def handle_admin_callback(q, chat_id, msg_id, data):
+    uid = (q.get("from") or {}).get("id")
+    if not is_owner(uid):
+        answer(q["id"], "⛔ خاصة بصاحب البوت")
+        return
+    answer(q["id"])
+    if data == "adm:stats":
+        s = load_settings()
+        _edit_or_send(chat_id, msg_id,
+                      "📊 إحصائيات بوت التحميل\n\n"
+                      f"👥 المستخدمين: {len(load_users())}\n"
+                      f"⬇️ التحميلات: {s.get('downloads', 0)}\n"
+                      f"🗄️ ملفات محفوظة في الكاش: {len(load_cache())}\n"
+                      f"🎬 فيديوهات مونتاج قرآن: {len(QURAN_VIDEOS)}\n"
+                      f"📿 فيديوهات جاهزة للنشر: {len(READY_QURAN_VIDEOS)}",
+                      kb([[btn("🔙 لوحة الأدمن", "adm:home")]]))
+    elif data == "adm:broadcast":
+        PENDING_BROADCAST.add(uid)
+        send_message(chat_id,
+                     "📣 ابعث رسالة الإذاعة ضوك (نص، صورة، فيديو…) "
+                     "وننسخها لكل المستخدمين.\nللإلغاء ابعث /cancel")
+    elif data == "adm:maint":
+        s = load_settings()
+        s["maintenance"] = not bool(s.get("maintenance"))
+        _save_json(SETTINGS_PATH, s)
+        _edit_or_send(chat_id, msg_id, admin_home_text(), admin_kb())
+    else:  # adm:home
+        _edit_or_send(chat_id, msg_id, admin_home_text(), admin_kb())
 
 def maybe_send_ad(chat_id):
     # In the original, ads arrive as occasional SEPARATE messages (e.g.
@@ -2011,9 +2087,9 @@ def handle_message(msg):
     uid = from_user.get("id")
     if chat.get("type") == "private":
         track_user(uid, from_user.get("username"))
-    is_owner = bool(OWNER_ID and uid == OWNER_ID)
+    owner = is_owner(uid)
     text = (msg.get("text") or "").strip()
-    if not is_owner and maint_on():
+    if not owner and maint_on():
         if chat.get("type") == "private":
             send_message(chat_id, MAINT_TEXT)
         return
@@ -2022,9 +2098,13 @@ def handle_message(msg):
         return
 
     # Owner broadcast: the message right after /broadcast.
-    if is_owner and uid in PENDING_BROADCAST and not text.startswith("/"):
+    if owner and uid in PENDING_BROADCAST and text.startswith("/cancel"):
         PENDING_BROADCAST.discard(uid)
-        users = [u for u in load_users() if int(u) != OWNER_ID]
+        send_message(chat_id, "❌ تلغات الإذاعة.")
+        return
+    if owner and uid in PENDING_BROADCAST and not text.startswith("/"):
+        PENDING_BROADCAST.discard(uid)
+        users = [u for u in load_users() if int(u) not in (OWNER_ID, SECOND_OWNER_ID)]
         ok = 0
         for u in users:
             try:
@@ -2047,8 +2127,14 @@ def handle_message(msg):
     if text.startswith("/ready"):
         send_ready_quran_video(chat_id, uid)
         return
+    if text.startswith("/admin"):
+        if not owner:
+            send_message(chat_id, "⛔ لوحة الأدمن خاصة بصاحب البوت.")
+            return
+        send_message(chat_id, admin_home_text(), admin_kb())
+        return
     if text.startswith("/stats"):
-        if not is_owner:
+        if not owner:
             send_message(chat_id, STATS_DENIED)
             return
         users = load_users()
@@ -2059,12 +2145,12 @@ def handle_message(msg):
                      f"🗄️ Cached files: {len(load_cache())}")
         return
     if text.startswith("/broadcast"):
-        if not is_owner:
+        if not owner:
             send_message(chat_id, STATS_DENIED)
             return
         reply = msg.get("reply_to_message")
         if reply:  # /broadcast as a reply: copy that message to everyone
-            users = [u for u in load_users() if int(u) != OWNER_ID]
+            users = [u for u in load_users() if int(u) not in (OWNER_ID, SECOND_OWNER_ID)]
             ok = 0
             for u in users:
                 try:
@@ -2113,7 +2199,10 @@ def handle_callback(q):
     uid = (q.get("from") or {}).get("id")
     if (msg.get("chat") or {}).get("type") == "private":
         track_user(uid)
-    if uid != OWNER_ID and maint_on():
+    if data.startswith("adm:") and chat_id:
+        handle_admin_callback(q, chat_id, msg.get("message_id"), data)
+        return
+    if not is_owner(uid) and maint_on():
         answer(q["id"], "🛠️ Maintenance")
         return
     if data == "gate:verify":
