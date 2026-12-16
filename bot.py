@@ -494,16 +494,19 @@ def _is_youtube_url(url):
     u = (url or "").lower()
     return "youtube." in u or "youtu.be" in u
 
-def _yt_opts(opts, client):
+def _yt_opts(opts, client, use_cookies=True):
     """Copy of opts pinned to one YouTube player client. When YouTube
     withholds every format from this server IP ("Requested format is
     not available"), another client often still gets formats."""
     o = dict(opts)
+    if not use_cookies:
+        o.pop("cookiefile", None)
     if client:
         o["extractor_args"] = {"youtube": {"player_client": [client]}}
     return o
 
-_YT_CLIENTS = [None, "tv", "visionos", "android_vr", "ios"]
+_YT_CLIENTS = [(None, True), ("visionos", False), ("android_vr", False),
+               ("mediaconnect", False), ("visionos", True)]
 
 def _yt_format_error(err):
     s = str(err).lower()
@@ -517,11 +520,11 @@ def extract_info(url):
     up to 3 times with a short pause — a single timeout must not surface
     to the user as a failed download."""
     attempts, sleeps = _retry_plan(url)
-    clients = _YT_CLIENTS if _is_youtube_url(url) else [None] * attempts
+    clients = _YT_CLIENTS if _is_youtube_url(url) else [(None, True)] * attempts
     last = None
-    for attempt, client in enumerate(clients):
+    for attempt, (client, _cookies) in enumerate(clients):
         try:
-            with _ydl(_yt_opts(_opts_for(url, BASE_YDL_OPTS), client)) as ydl:
+            with _ydl(_yt_opts(_opts_for(url, BASE_YDL_OPTS), client, _cookies)) as ydl:
                 return ydl.extract_info(url, download=False)
         except Exception as e:
             last = e
@@ -650,11 +653,11 @@ def download_media(url, quality):
     if _IG_COOKIES_FILE and "instagram." in (url or ""):
         opts["cookiefile"] = _IG_COOKIES_FILE
     attempts, sleeps = _retry_plan(url)
-    clients = _YT_CLIENTS if _is_youtube_url(url) else [None] * attempts
+    clients = _YT_CLIENTS if _is_youtube_url(url) else [(None, True)] * attempts
     last = None
-    for attempt, client in enumerate(clients):
+    for attempt, (client, _cookies) in enumerate(clients):
         try:
-            with _ydl(_yt_opts(opts, client)) as ydl:
+            with _ydl(_yt_opts(opts, client, _cookies)) as ydl:
                 info = ydl.extract_info(url, download=True)
                 path = ydl.prepare_filename(info)
             break
