@@ -490,6 +490,26 @@ def _is_transient(err):
                                 "connection", "temporarily", "eof occurred",
                                 "transporterror"))
 
+def _is_youtube_url(url):
+    u = (url or "").lower()
+    return "youtube." in u or "youtu.be" in u
+
+def _yt_opts(opts, client):
+    """Copy of opts pinned to one YouTube player client. When YouTube
+    withholds every format from this server IP ("Requested format is
+    not available"), another client often still gets formats."""
+    o = dict(opts)
+    if client:
+        o["extractor_args"] = {"youtube": {"player_client": [client]}}
+    return o
+
+_YT_CLIENTS = [None, "tv", "visionos", "android_vr", "ios"]
+
+def _yt_format_error(err):
+    s = str(err).lower()
+    return any(k in s for k in ("format is not available", "sign in to confirm",
+                                "not a bot", "no video formats"))
+
 def extract_info(url):
     """Return the yt-dlp info dict for a URL (no download).
 
@@ -497,16 +517,18 @@ def extract_info(url):
     up to 3 times with a short pause — a single timeout must not surface
     to the user as a failed download."""
     attempts, sleeps = _retry_plan(url)
+    clients = _YT_CLIENTS if _is_youtube_url(url) else [None] * attempts
     last = None
-    for attempt in range(attempts):
+    for attempt, client in enumerate(clients):
         try:
-            with _ydl(_opts_for(url, BASE_YDL_OPTS)) as ydl:
+            with _ydl(_yt_opts(_opts_for(url, BASE_YDL_OPTS), client)) as ydl:
                 return ydl.extract_info(url, download=False)
         except Exception as e:
             last = e
-            if attempt < attempts - 1 and _is_transient(e):
-                print("extract retry", attempt + 1, "for", url, ":", e, flush=True)
-                time.sleep(sleeps[min(attempt, len(sleeps) - 1)])
+            if attempt < len(clients) - 1 and (_is_transient(e) or _yt_format_error(e)):
+                print("extract retry", attempt + 1, client, "for", url, ":", e, flush=True)
+                if _is_transient(e):
+                    time.sleep(sleeps[min(attempt, len(sleeps) - 1)])
                 continue
             raise
     raise last
@@ -628,18 +650,20 @@ def download_media(url, quality):
     if _IG_COOKIES_FILE and "instagram." in (url or ""):
         opts["cookiefile"] = _IG_COOKIES_FILE
     attempts, sleeps = _retry_plan(url)
+    clients = _YT_CLIENTS if _is_youtube_url(url) else [None] * attempts
     last = None
-    for attempt in range(attempts):
+    for attempt, client in enumerate(clients):
         try:
-            with _ydl(opts) as ydl:
+            with _ydl(_yt_opts(opts, client)) as ydl:
                 info = ydl.extract_info(url, download=True)
                 path = ydl.prepare_filename(info)
             break
         except Exception as e:
             last = e
-            if attempt < attempts - 1 and _is_transient(e):
-                print("download retry", attempt + 1, "for", url, ":", e, flush=True)
-                time.sleep(sleeps[min(attempt, len(sleeps) - 1)])
+            if attempt < len(clients) - 1 and (_is_transient(e) or _yt_format_error(e)):
+                print("download retry", attempt + 1, client, "for", url, ":", e, flush=True)
+                if _is_transient(e):
+                    time.sleep(sleeps[min(attempt, len(sleeps) - 1)])
                 continue
             raise
     else:
