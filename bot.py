@@ -381,11 +381,19 @@ _NODE = shutil.which("node") or ("/usr/bin/node" if os.path.exists("/usr/bin/nod
 if _NODE:
     BASE_YDL_OPTS["js_runtimes"] = {"node": {"path": _NODE}}
 
-# Optional: YouTube may bot-check datacenter IPs on actual downloads.
-# If a cookies.txt (Netscape format, exported from a logged-in browser)
-# exists in the project folder — or YT_COOKIES_FILE points to one — it is
-# passed to yt-dlp automatically.
+# YouTube bot-checks datacenter IPs on actual downloads. The YT_COOKIES
+# env var holds the full Netscape cookies.txt export (set on Render,
+# where the disk is ephemeral); it is written to a file at startup and
+# passed to yt-dlp. A cookies.txt in the project folder — or
+# YT_COOKIES_FILE pointing to one — works too.
 _COOKIES = os.environ.get("YT_COOKIES_FILE", "").strip() or os.path.join(BASE_DIR, "cookies.txt")
+_yt_raw = os.environ.get("YT_COOKIES", "").strip()
+if _yt_raw:
+    try:
+        with open(_COOKIES, "w", encoding="utf-8") as fh:
+            fh.write(_yt_raw if _yt_raw.endswith("\n") else _yt_raw + "\n")
+    except Exception as e:
+        print("YT_COOKIES write failed:", e, flush=True)
 if os.path.exists(_COOKIES):
     BASE_YDL_OPTS["cookiefile"] = _COOKIES
 
