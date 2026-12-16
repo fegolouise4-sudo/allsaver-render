@@ -35,6 +35,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -372,7 +373,9 @@ def _ydl(opts):
     import yt_dlp
     return yt_dlp.YoutubeDL(opts)
 
-BASE_YDL_OPTS = {"quiet": True, "no_warnings": True, "noplaylist": True}
+BASE_YDL_OPTS = {"quiet": True, "no_warnings": True, "noplaylist": True,
+                 "socket_timeout": 20, "retries": 2, "fragment_retries": 2,
+                 "concurrent_fragment_downloads": 4}
 
 # YouTube serves most formats split (video-only + audio-only) and needs a
 # JavaScript runtime to unlock the full format list. Node is present on
@@ -490,23 +493,74 @@ def _is_transient(err):
                                 "connection", "temporarily", "eof occurred",
                                 "transporterror"))
 
+
+# YouTube withholds formats from Render's direct IP; ASTA gets through
+# via Tor, so this bot keeps the same Tor fallback for YouTube only.
+TOR_PROXY = "socks5h://127.0.0.1:9050"
+_TOR_TRIED = False
+
+def _tor_alive():
+    try:
+        with socket.create_connection(("127.0.0.1", 9050), timeout=3):
+            return True
+    except Exception:
+        return False
+
+def _ensure_tor():
+    global _TOR_TRIED
+    if _tor_alive():
+        return True
+    if _TOR_TRIED:
+        return False
+    _TOR_TRIED = True
+    torbin = shutil.which("tor")
+    if not torbin:
+        print("tor binary missing", flush=True)
+        return False
+    try:
+        torrc = os.path.join(BASE_DIR, "torrc.runtime")
+        with open(torrc, "w") as fh:
+            fh.write("SocksPort 9050\nControlPort 9051\nCookieAuthentication 0\n"
+                     "DataDirectory " + os.path.join(BASE_DIR, "tor-data") + "\n")
+        subprocess.Popen([torbin, "-f", torrc], stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    except Exception as e:
+        print("tor start failed:", e, flush=True)
+        return False
+    for _ in range(30):
+        if _tor_alive():
+            return True
+        time.sleep(2)
+    return False
+
+def _tor_newnym():
+    try:
+        with socket.create_connection(("127.0.0.1", 9051), timeout=5) as c:
+            c.sendall(b"AUTHENTICATE\r\nSIGNAL NEWNYM\r\nQUIT\r\n")
+            c.recv(1024)
+    except Exception:
+        pass
+
 def _is_youtube_url(url):
     u = (url or "").lower()
     return "youtube." in u or "youtu.be" in u
 
-def _yt_opts(opts, client, use_cookies=True):
+def _yt_opts(opts, client, use_cookies=True, use_tor=False):
     """Copy of opts pinned to one YouTube player client. When YouTube
     withholds every format from this server IP ("Requested format is
     not available"), another client often still gets formats."""
     o = dict(opts)
     if not use_cookies:
         o.pop("cookiefile", None)
+    if use_tor:
+        o["proxy"] = TOR_PROXY
     if client:
         o["extractor_args"] = {"youtube": {"player_client": [client]}}
     return o
 
-_YT_CLIENTS = [(None, True), ("visionos", False), ("android_vr", False),
-               ("mediaconnect", False), ("visionos", True)]
+_YT_CLIENTS = [("visionos", False, False), ("visionos", False, True),
+               (None, True, False), ("android_vr", False, True),
+               ("mediaconnect", False, True)]
 
 def _yt_format_error(err):
     s = str(err).lower()
@@ -520,16 +574,20 @@ def extract_info(url):
     up to 3 times with a short pause — a single timeout must not surface
     to the user as a failed download."""
     attempts, sleeps = _retry_plan(url)
-    clients = _YT_CLIENTS if _is_youtube_url(url) else [(None, True)] * attempts
+    clients = _YT_CLIENTS if _is_youtube_url(url) else [(None, True, False)] * attempts
     last = None
-    for attempt, (client, _cookies) in enumerate(clients):
+    for attempt, (client, _cookies, _tor) in enumerate(clients):
+        if _tor and not _ensure_tor():
+            continue
         try:
-            with _ydl(_yt_opts(_opts_for(url, BASE_YDL_OPTS), client, _cookies)) as ydl:
+            with _ydl(_yt_opts(_opts_for(url, BASE_YDL_OPTS), client, _cookies, _tor)) as ydl:
                 return ydl.extract_info(url, download=False)
         except Exception as e:
             last = e
             if attempt < len(clients) - 1 and (_is_transient(e) or _yt_format_error(e)):
                 print("extract retry", attempt + 1, client, "for", url, ":", e, flush=True)
+                if _tor:
+                    _tor_newnym()
                 if _is_transient(e):
                     time.sleep(sleeps[min(attempt, len(sleeps) - 1)])
                 continue
@@ -653,11 +711,13 @@ def download_media(url, quality):
     if _IG_COOKIES_FILE and "instagram." in (url or ""):
         opts["cookiefile"] = _IG_COOKIES_FILE
     attempts, sleeps = _retry_plan(url)
-    clients = _YT_CLIENTS if _is_youtube_url(url) else [(None, True)] * attempts
+    clients = _YT_CLIENTS if _is_youtube_url(url) else [(None, True, False)] * attempts
     last = None
-    for attempt, (client, _cookies) in enumerate(clients):
+    for attempt, (client, _cookies, _tor) in enumerate(clients):
+        if _tor and not _ensure_tor():
+            continue
         try:
-            with _ydl(_yt_opts(opts, client, _cookies)) as ydl:
+            with _ydl(_yt_opts(opts, client, _cookies, _tor)) as ydl:
                 info = ydl.extract_info(url, download=True)
                 path = ydl.prepare_filename(info)
             break
@@ -665,6 +725,8 @@ def download_media(url, quality):
             last = e
             if attempt < len(clients) - 1 and (_is_transient(e) or _yt_format_error(e)):
                 print("download retry", attempt + 1, client, "for", url, ":", e, flush=True)
+                if _tor:
+                    _tor_newnym()
                 if _is_transient(e):
                     time.sleep(sleeps[min(attempt, len(sleeps) - 1)])
                 continue
