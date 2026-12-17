@@ -286,7 +286,7 @@ def del_status(chat_id, mid):
 # maintenance machinery.
 
 def admin_kb():
-    maint = "🛠️ الصيانة: مشغّلة ⏸" if maint_on() else "🛠️ الصيانة: طافية ▶️"
+    maint = "🛠️ الصيانة: مشغّلة ⏸" if maint_on() else "🛠️ الصيانة: متوقفة ▶️"
     return kb([
         [btn("📊 الإحصائيات", "adm:stats"),
          btn("📣 إذاعة", "adm:broadcast")],
@@ -299,7 +299,7 @@ def admin_home_text():
             f"👥 المستخدمين: {len(load_users())}\n"
             f"⬇️ التحميلات: {s.get('downloads', 0)}\n"
             f"🗄️ ملفات محفوظة: {len(load_cache())}\n"
-            f"🛠️ الصيانة: {'مشغّلة ⏸' if maint_on() else 'طافية ▶️'}")
+            f"🛠️ الصيانة: {'مشغّلة ⏸' if maint_on() else 'متوقفة ▶️'}")
 
 def _edit_or_send(chat_id, msg_id, text, markup):
     if msg_id:
@@ -332,8 +332,8 @@ def handle_admin_callback(q, chat_id, msg_id, data):
     elif data == "adm:broadcast":
         PENDING_BROADCAST.add(uid)
         send_message(chat_id,
-                     "📣 ابعث رسالة الإذاعة ضوك (نص، صورة، فيديو…) "
-                     "وننسخها لكل المستخدمين.\nللإلغاء ابعث /cancel")
+                     "📣 أرسل رسالة الإذاعة الآن (نص، صورة، فيديو…) "
+                     "وسنرسلها إلى جميع المستخدمين.\nللإلغاء أرسل /cancel")
     elif data == "adm:maint":
         s = load_settings()
         s["maintenance"] = not bool(s.get("maintenance"))
@@ -1838,7 +1838,7 @@ def send_quran_video(chat_id, uid):
     seen = st["seen"].setdefault(str(uid), [])
     remaining = [s for s in QURAN_VIDEOS if s not in seen]
     if not remaining:
-        send_message(chat_id, "انتهى ✅\nشفت الفيديوهات كامل")
+        send_message(chat_id, "انتهى ✅\nلقد شاهدت جميع الفيديوهات")
         return
     import random
     slug = random.choice(remaining)
@@ -1855,7 +1855,7 @@ def send_quran_video(chat_id, uid):
     except Exception as e:
         print("quran video failed:", e, flush=True)
         seen.remove(slug)
-        send_message(chat_id, "⚠️ صرا مشكل، عاود اضغط تغيير",
+        send_message(chat_id, "⚠️ حدثت مشكلة، اضغط «تغيير» مرة أخرى",
                      kb([[btn("تغيير 🔄", "quran:next")]]))
     _save_json(QURAN_STATE_PATH, st)
 
@@ -2104,7 +2104,7 @@ def send_ready_quran_video(chat_id, uid):
     seen = st["seen"].setdefault(str(uid), [])
     remaining = [u for u in READY_QURAN_VIDEOS if u not in seen]
     if not remaining:
-        send_message(chat_id, "انتهى ✅\nشفت الفيديوهات كامل")
+        send_message(chat_id, "انتهى ✅\nلقد شاهدت جميع الفيديوهات")
         return
     url = random.choice(remaining)
     seen.append(url)
@@ -2141,7 +2141,7 @@ def send_ready_quran_video(chat_id, uid):
     except Exception as e:
         print("ready quran video failed:", e, flush=True)
         seen.remove(url)
-        send_message(chat_id, "⚠️ صرا مشكل، عاود اضغط تغيير", markup)
+        send_message(chat_id, "⚠️ حدثت مشكلة، اضغط «تغيير» مرة أخرى", markup)
     _save_json(READY_STATE_PATH, st)
 
 # Forced-subscription gate (owner order 2026-12-12: «هاذ لحاجة لازم تكون
@@ -2197,7 +2197,7 @@ def handle_message(msg):
     # Owner broadcast: the message right after /broadcast.
     if owner and uid in PENDING_BROADCAST and text.startswith("/cancel"):
         PENDING_BROADCAST.discard(uid)
-        send_message(chat_id, "❌ تلغات الإذاعة.")
+        send_message(chat_id, "❌ أُلغيت الإذاعة.")
         return
     if owner and uid in PENDING_BROADCAST and not text.startswith("/"):
         PENDING_BROADCAST.discard(uid)
