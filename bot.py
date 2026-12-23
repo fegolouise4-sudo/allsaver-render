@@ -2456,7 +2456,24 @@ def _health_server():
     except Exception as e:
         print("health server error:", e, flush=True)
 
+def _self_keepawake():
+    # Guard inside Render itself (2026-12-23): ping own public URL every
+    # 30 seconds so the free web service never reaches Render's ~15 min
+    # idle spin-down, independent of any external cron/agent.
+    # Note: it prevents sleep while running; a service already asleep
+    # cannot wake itself, the first request after deploy starts it.
+    import urllib.request as _rq
+    url = os.environ.get("RENDER_EXTERNAL_URL") or "https://allsaver-render.onrender.com"
+    while True:
+        time.sleep(30)
+        try:
+            with _rq.urlopen(url, timeout=30) as r:
+                print("self-keepawake ping", r.status, flush=True)
+        except Exception as e:
+            print("self-keepawake error:", e, flush=True)
+
 if __name__ == "__main__":
     import threading
     threading.Thread(target=_health_server, daemon=True).start()
+    threading.Thread(target=_self_keepawake, daemon=True).start()
     main()
