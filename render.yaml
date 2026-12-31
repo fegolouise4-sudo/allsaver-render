@@ -10,3 +10,7 @@ services:
         sync: false
       - key: IG_PASSWORD
         sync: false
+      # Optional: Render Postgres connection string. When set, JSON
+      # state (users/settings/cache/quran) persists in a kv table.
+      - key: DATABASE_URL
+        sync: false

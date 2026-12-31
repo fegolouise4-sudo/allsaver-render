@@ -1,2 +1,9 @@
 __pycache__/
 *.pyc
+users.json
+cache.json
+settings.json
+quran_state.json
+ready_quran_state.json
+*.json.tmp
+bot.py.bak*

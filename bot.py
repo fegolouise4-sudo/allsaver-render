@@ -38,6 +38,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
@@ -153,19 +154,132 @@ STATS_DENIED = "⛔ This command is for the bot owner only."
 YTDLP_MISSING = "⚠️ The download engine (yt-dlp) is not installed on the server yet. The owner needs to run: pip install -r requirements.txt"
 
 # ---------------------------------------------------------------- storage
+# Optional Postgres persistence: when DATABASE_URL is set (Render
+# Postgres, added by the owner in the Render dashboard), every JSON
+# state file (users/settings/cache/quran_state/ready_quran_state) is
+# mirrored into a single kv table (key text PRIMARY KEY, value jsonb),
+# keyed "allsaver:<filename>" so this bot can share one database with
+# the other bots. The DB row wins on load; a missing row is seeded
+# from the existing/bundled JSON file; every save writes through to
+# both file and DB. Without DATABASE_URL — or if Postgres/psycopg is
+# unreachable — behaviour is exactly the old JSON files. Never raises.
+
+_DB_PREFIX = "allsaver:"
+_db_lock = threading.Lock()
+_db_conn = None
+_db_retry_at = 0.0
+_db_dirty = set()  # keys saved to file while the DB was unreachable
+
+def _db_connect():
+    """Live psycopg connection or None. Retries at most once a minute
+    after a failure so a dead DB cannot slow the bot down."""
+    global _db_conn, _db_retry_at
+    url = (os.environ.get("DATABASE_URL") or "").strip()
+    if not url:
+        return None
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    with _db_lock:
+        if _db_conn is not None:
+            return _db_conn
+        if time.time() < _db_retry_at:
+            return None
+        try:
+            import psycopg
+            conn = psycopg.connect(
+                url, connect_timeout=5, autocommit=True,
+                options="-c statement_timeout=5000")
+            conn.execute("CREATE TABLE IF NOT EXISTS kv "
+                         "(key text PRIMARY KEY, value jsonb NOT NULL)")
+            _db_conn = conn
+            print("persistence: Postgres kv table ready", flush=True)
+        except Exception as e:
+            print("persistence: DATABASE_URL unusable, JSON files only:",
+                  e, flush=True)
+            _db_conn = None
+            _db_retry_at = time.time() + 60
+        return _db_conn
+
+def _db_drop():
+    global _db_conn, _db_retry_at
+    with _db_lock:
+        try:
+            if _db_conn is not None:
+                _db_conn.close()
+        except Exception:
+            pass
+        _db_conn = None
+        _db_retry_at = time.time() + 60
+
+def _kv_key(path):
+    return _DB_PREFIX + os.path.basename(path)
+
+def _kv_store(path, data):
+    """Write-through to Postgres. Returns True on success (or when no
+    DATABASE_URL is configured at all)."""
+    if not (os.environ.get("DATABASE_URL") or "").strip():
+        return True
+    conn = _db_connect()
+    if conn is None:
+        _db_dirty.add(_kv_key(path))
+        return False
+    try:
+        with _db_lock:
+            conn.execute(
+                "INSERT INTO kv (key, value) VALUES (%s, %s::jsonb) "
+                "ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+                (_kv_key(path), json.dumps(data, ensure_ascii=False)))
+        _db_dirty.discard(_kv_key(path))
+        return True
+    except Exception as e:
+        print("persistence: DB save failed, file kept:", e, flush=True)
+        _db_dirty.add(_kv_key(path))
+        _db_drop()
+        return False
 
 def _load_json(path, default):
+    conn = _db_connect()
+    if conn is not None and _kv_key(path) not in _db_dirty:
+        try:
+            with _db_lock:
+                row = conn.execute("SELECT value FROM kv WHERE key = %s",
+                                   (_kv_key(path),)).fetchone()
+            if row is not None:
+                return row[0]
+        except Exception as e:
+            print("persistence: DB load failed, using file:", e, flush=True)
+            _db_drop()
+            conn = None
     try:
         with open(path, encoding="utf-8") as fh:
-            return json.load(fh)
+            data = json.load(fh)
     except Exception:
         return default
+    if conn is not None:
+        # Seed an empty DB from the bundled/existing JSON file, or
+        # flush a file that was saved while the DB was unreachable.
+        _kv_store(path, data)
+    return data
 
 def _save_json(path, data):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    except Exception as e:
+        print("persistence: file save failed:", e, flush=True)
+    _kv_store(path, data)
+
+def init_persistence():
+    """Startup: connect (if DATABASE_URL set) and load/seed every
+    state file so the DB is the source of truth from the first
+    message. No-op without DATABASE_URL."""
+    if _db_connect() is None:
+        return
+    for p in (USERS_PATH, CACHE_PATH, SETTINGS_PATH,
+              QURAN_STATE_PATH, READY_STATE_PATH):
+        _load_json(p, {})
 
 def load_users():
     return _load_json(USERS_PATH, {})
@@ -219,6 +333,63 @@ def btn(text, data=None, url=None):
     else:
         b["callback_data"] = data
     return b
+
+# Persistent reply keyboard (private chat, sent on /start). The inline
+# menus (quality picker, تغيير 🔄, admin, gate) keep working as before;
+# these buttons simply arrive as ordinary text messages.
+BTN_DOWNLOAD = "⬇️ تحميل من رابط"
+BTN_QURAN = "🎬 فيديوهات مونتاج قرآن"
+BTN_READY = "📿 فيديوهات قرآن جاهزة"
+BTN_HELP = "❓ المساعدة"
+BTN_CHANNEL = "📢 القناة"
+MAIN_KB = {"keyboard": [[{"text": BTN_DOWNLOAD}],
+                        [{"text": BTN_QURAN}, {"text": BTN_READY}],
+                        [{"text": BTN_HELP}, {"text": BTN_CHANNEL}]],
+           "resize_keyboard": True, "is_persistent": True}
+MAIN_KB_BUTTONS = (BTN_DOWNLOAD, BTN_QURAN, BTN_READY, BTN_HELP, BTN_CHANNEL)
+
+DOWNLOAD_PROMPT = ("⬇️ أرسل رابط الفيديو أو الصورة أو الصوت الذي تريد "
+                   "تحميله، وسأرسله إليك جاهزًا.")
+HELP_TEXT = ("❓ المساعدة\n\n"
+             "⬇️ تحميل من رابط: أرسل رابطًا من يوتيوب أو إنستغرام أو "
+             "تيك توك أو فيسبوك أو غيرها، وسيصلك الملف جاهزًا للتحميل.\n"
+             "🎬 فيديوهات مونتاج قرآن: فيديوهات طبيعة لمونتاج القرآن، "
+             "واضغط «تغيير 🔄» لعرض فيديو آخر.\n"
+             "📿 فيديوهات قرآن جاهزة: فيديوهات قرآن جاهزة للنشر، "
+             "واضغط «تغيير 🔄» لعرض فيديو آخر.\n"
+             "📢 القناة: قناتنا على تيليغرام.")
+
+# Anti-spam cooldown (like @ClaroDealsDZBot): one processed message
+# per user every ~3s in private chat; flooding is ignored after a
+# single polite wait message. Inline taps have their own bucket so
+# e.g. picking a quality right after sending a link still works.
+# Owners (@filaaman + @claroak) always bypass.
+COOLDOWN_SEC = 3.0
+COOLDOWN_TEXT = "⏳ انتظر قليلًا ثم أعد المحاولة بعد ثوانٍ."
+_cooldown_last = {}    # (uid, bucket) -> monotonic time
+_cooldown_warned = set()
+
+def _cooldown_pass(uid, bucket="msg"):
+    if not uid or is_owner(uid):
+        return True
+    now = time.monotonic()
+    key = (uid, bucket)
+    if now - _cooldown_last.get(key, 0.0) < COOLDOWN_SEC:
+        return False
+    _cooldown_last[key] = now
+    _cooldown_warned.discard(key)
+    if len(_cooldown_last) > 10000:  # prune stale entries
+        for k in [k for k, t in _cooldown_last.items() if now - t > 60]:
+            del _cooldown_last[k]
+            _cooldown_warned.discard(k)
+    return True
+
+def _cooldown_warn_once(uid, bucket="msg"):
+    key = (uid, bucket)
+    if key in _cooldown_warned:
+        return False
+    _cooldown_warned.add(key)
+    return True
 
 # ---------------------------------------------------------------- api
 
@@ -2186,12 +2357,32 @@ def handle_message(msg):
         track_user(uid, from_user.get("username"))
     owner = is_owner(uid)
     text = (msg.get("text") or "").strip()
+    if chat.get("type") == "private" and not _cooldown_pass(uid):
+        if _cooldown_warn_once(uid):
+            send_message(chat_id, COOLDOWN_TEXT)
+        return
     if not owner and maint_on():
         if chat.get("type") == "private":
             send_message(chat_id, MAINT_TEXT)
         return
     if chat.get("type") == "private" and not _gate_ok(uid):
         _gate_screen(chat_id)
+        return
+
+    # Persistent reply-keyboard buttons (private chat, after the gate).
+    if chat.get("type") == "private" and text in MAIN_KB_BUTTONS:
+        if text == BTN_DOWNLOAD:
+            send_message(chat_id, DOWNLOAD_PROMPT, MAIN_KB)
+        elif text == BTN_QURAN:
+            send_quran_video(chat_id, uid)
+        elif text == BTN_READY:
+            send_ready_quran_video(chat_id, uid)
+        elif text == BTN_HELP:
+            send_message(chat_id, HELP_TEXT, MAIN_KB)
+        elif text == BTN_CHANNEL:
+            send_message(chat_id,
+                         f"📢 قناتنا على تيليغرام:\n{GATE_NAME}",
+                         kb([[btn("📢 " + GATE_CHANNEL, url=GATE_LINK)]]))
         return
 
     # Owner broadcast: the message right after /broadcast.
@@ -2215,8 +2406,17 @@ def handle_message(msg):
         return
 
     if text.startswith("/start"):
-        send_message(chat_id, WELCOME,
-                     kb([[btn("📿 فيديوهات قرآن جاهزة للنشر", "ready:next")]]))
+        if chat.get("type") == "private":
+            send_message(chat_id, WELCOME, MAIN_KB)
+        else:
+            send_message(chat_id, WELCOME,
+                         kb([[btn("📿 فيديوهات قرآن جاهزة للنشر", "ready:next")]]))
+        return
+    if text.startswith("/help"):
+        if chat.get("type") == "private":
+            send_message(chat_id, HELP_TEXT, MAIN_KB)
+        else:
+            send_message(chat_id, HELP_TEXT)
         return
     if text.startswith("/quran"):
         send_quran_video(chat_id, uid)
@@ -2296,6 +2496,11 @@ def handle_callback(q):
     uid = (q.get("from") or {}).get("id")
     if (msg.get("chat") or {}).get("type") == "private":
         track_user(uid)
+    if (msg.get("chat") or {}).get("type") == "private" \
+            and not _cooldown_pass(uid, "cb"):
+        answer(q["id"], COOLDOWN_TEXT if _cooldown_warn_once(uid, "cb")
+               else None)
+        return
     if data.startswith("adm:") and chat_id:
         handle_admin_callback(q, chat_id, msg.get("message_id"), data)
         return
@@ -2305,8 +2510,11 @@ def handle_callback(q):
     if data == "gate:verify":
         if _gate_ok(uid):
             answer(q["id"], "✅ تم التحقق بنجاح")
-            send_message(chat_id, WELCOME,
-                         kb([[btn("📿 فيديوهات قرآن جاهزة للنشر", "ready:next")]]))
+            if (msg.get("chat") or {}).get("type") == "private":
+                send_message(chat_id, WELCOME, MAIN_KB)
+            else:
+                send_message(chat_id, WELCOME,
+                             kb([[btn("📿 فيديوهات قرآن جاهزة للنشر", "ready:next")]]))
         else:
             answer(q["id"], "❌ لم تنضم إلى القناة بعد")
         return
@@ -2413,6 +2621,7 @@ def apply_startup_branding():
             print("setMyDescription failed:", e, flush=True)
 
 def main():
+    init_persistence()
     apply_startup_branding()
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
     offset = 0
